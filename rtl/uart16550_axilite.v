@@ -524,11 +524,39 @@ module uart16550_axilite (
     reg       lsr_fe;
     reg       lsr_bi;
 
+    // 2-FF synchronizers for asynchronous external modem inputs
+    reg cts_n_meta, cts_n_sync;
+    reg dsr_n_meta, dsr_n_sync;
+    reg ri_n_meta,  ri_n_sync;
+    reg dcd_n_meta, dcd_n_sync;
+
+    always @(posedge s_axi_aclk) begin
+        if (!s_axi_aresetn) begin
+            cts_n_meta <= cts_n;
+            cts_n_sync <= cts_n;
+            dsr_n_meta <= dsr_n;
+            dsr_n_sync <= dsr_n;
+            ri_n_meta  <= ri_n;
+            ri_n_sync  <= ri_n;
+            dcd_n_meta <= dcd_n;
+            dcd_n_sync <= dcd_n;
+        end else begin
+            cts_n_meta <= cts_n;
+            cts_n_sync <= cts_n_meta;
+            dsr_n_meta <= dsr_n;
+            dsr_n_sync <= dsr_n_meta;
+            ri_n_meta  <= ri_n;
+            ri_n_sync  <= ri_n_meta;
+            dcd_n_meta <= dcd_n;
+            dcd_n_sync <= dcd_n_meta;
+        end
+    end
+
     // Modem status inputs (active-high logic; looped back from MCR in LOOP mode)
-    wire msr_cts = mcr_loop ? mcr_rts  : ~cts_n;
-    wire msr_dsr = mcr_loop ? mcr_dtr  : ~dsr_n;
-    wire msr_ri  = mcr_loop ? mcr_out1 : ~ri_n;
-    wire msr_dcd = mcr_loop ? mcr_out2 : ~dcd_n;
+    wire msr_cts = mcr_loop ? mcr_rts  : ~cts_n_sync;
+    wire msr_dsr = mcr_loop ? mcr_dtr  : ~dsr_n_sync;
+    wire msr_ri  = mcr_loop ? mcr_out1 : ~ri_n_sync;
+    wire msr_dcd = mcr_loop ? mcr_out2 : ~dcd_n_sync;
 
     reg  msr_cts_prev, msr_dsr_prev, msr_ri_prev, msr_dcd_prev;
     reg  msr_dcts, msr_ddsr, msr_teri, msr_ddcd;
@@ -666,10 +694,10 @@ module uart16550_axilite (
             lsr_fe       <= 1'b0;
             lsr_bi       <= 1'b0;
 
-            msr_cts_prev <= 1'b0;
-            msr_dsr_prev <= 1'b0;
-            msr_ri_prev  <= 1'b0;
-            msr_dcd_prev <= 1'b0;
+            msr_cts_prev <= ~cts_n;
+            msr_dsr_prev <= ~dsr_n;
+            msr_ri_prev  <= ~ri_n;
+            msr_dcd_prev <= ~dcd_n;
             msr_dcts     <= 1'b0;
             msr_ddsr     <= 1'b0;
             msr_teri     <= 1'b0;
