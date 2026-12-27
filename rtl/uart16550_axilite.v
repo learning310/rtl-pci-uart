@@ -75,39 +75,47 @@ module uart16550_axilite (
     output wire        irq
 );
 
-    // Unused AXI protection / high address bits
+    // Unused AXI protection / sub-word write address bits
     /* verilator lint_off UNUSED */
-    wire [2:0] unused_awprot = s_axi_awprot;
-    wire [2:0] unused_arprot = s_axi_arprot;
-    wire       unused_awaddr3 = s_axi_awaddr[3];
-    wire       unused_araddr3 = s_axi_araddr[3];
-    wire [3:0] unused_wstrb   = s_axi_wstrb;
+    wire [2:0] unused_awprot    = s_axi_awprot;
+    wire [2:0] unused_arprot    = s_axi_arprot;
+    wire [1:0] unused_awaddr_lo = s_axi_awaddr[1:0];
     /* verilator lint_on UNUSED */
 
     // =========================================================================
     // 1. AXI4-Lite Slave Front-End
     // =========================================================================
     reg        aw_got;
-    reg [2:0]  aw_addr_lat;
+    reg [1:0]  aw_word_lat; // s_axi_awaddr[3:2]
     reg        w_got;
     reg [31:0] w_data_lat;
+    reg [3:0]  w_strb_lat;
 
-    wire       reg_wr_en   = aw_got && w_got && !s_axi_bvalid;
-    wire [2:0] reg_wr_addr = aw_addr_lat;
-    reg  [7:0] reg_wr_data;
+    wire       reg_wr_en = aw_got && w_got && !s_axi_bvalid;
+    wire       wr_word0  = reg_wr_en && !aw_word_lat[1] && !aw_word_lat[0];
+    wire       wr_word1  = reg_wr_en && !aw_word_lat[1] &&  aw_word_lat[0];
 
-    always @(*) begin
-        case (aw_addr_lat[1:0])
-            2'd0: reg_wr_data = w_data_lat[7:0];
-            2'd1: reg_wr_data = w_data_lat[15:8];
-            2'd2: reg_wr_data = w_data_lat[23:16];
-            2'd3: reg_wr_data = w_data_lat[31:24];
-        endcase
-    end
+    // Per-byte-lane write enables driven by WSTRB (supports 1/2/4B & aligned masters)
+    wire       wr_r0 = wr_word0 && w_strb_lat[0]; // 0x0: THR / DLL
+    wire       wr_r1 = wr_word0 && w_strb_lat[1]; // 0x1: IER / DLM
+    wire       wr_r2 = wr_word0 && w_strb_lat[2]; // 0x2: FCR
+    wire       wr_r3 = wr_word0 && w_strb_lat[3]; // 0x3: LCR
+    wire       wr_r4 = wr_word1 && w_strb_lat[0]; // 0x4: MCR
+    wire       wr_r7 = wr_word1 && w_strb_lat[3]; // 0x7: SCR
 
-    wire       reg_rd_en   = s_axi_arvalid && s_axi_arready;
-    wire [2:0] reg_rd_addr = s_axi_araddr[2:0];
-    reg  [7:0] reg_rd_data;
+    wire [7:0] wr_lane0 = w_data_lat[7:0];
+    wire [7:0] wr_lane1 = w_data_lat[15:8];
+    wire [7:0] wr_lane2 = w_data_lat[23:16];
+    wire [7:0] wr_lane3 = w_data_lat[31:24];
+
+    /* verilator lint_off UNUSED */
+    wire [2:0] unused_fcr_bits = wr_lane2[5:3];
+    /* verilator lint_on UNUSED */
+
+    wire       reg_rd_en    = s_axi_arvalid && s_axi_arready;
+    wire       reg_rd_valid = reg_rd_en && !s_axi_araddr[3];
+    wire [2:0] reg_rd_addr  = s_axi_araddr[2:0];
+    reg [31:0] reg_rd_word;
 
     always @(posedge s_axi_aclk) begin
         if (!s_axi_aresetn) begin
@@ -116,9 +124,10 @@ module uart16550_axilite (
             s_axi_bvalid  <= 1'b0;
             s_axi_bresp   <= 2'b00;
             aw_got        <= 1'b0;
-            aw_addr_lat   <= 3'd0;
+            aw_word_lat   <= 2'd0;
             w_got         <= 1'b0;
             w_data_lat    <= 32'd0;
+            w_strb_lat    <= 4'd0;
 
             s_axi_arready <= 1'b0;
             s_axi_rvalid  <= 1'b0;
@@ -128,7 +137,7 @@ module uart16550_axilite (
             // Write address capture
             if (s_axi_awvalid && s_axi_awready) begin
                 aw_got        <= 1'b1;
-                aw_addr_lat   <= s_axi_awaddr[2:0];
+                aw_word_lat   <= s_axi_awaddr[3:2];
                 s_axi_awready <= 1'b0;
             end else if (!aw_got && !s_axi_bvalid) begin
                 s_axi_awready <= 1'b1;
@@ -138,6 +147,7 @@ module uart16550_axilite (
             if (s_axi_wvalid && s_axi_wready) begin
                 w_got        <= 1'b1;
                 w_data_lat   <= s_axi_wdata;
+                w_strb_lat   <= s_axi_wstrb;
                 s_axi_wready <= 1'b0;
             end else if (!w_got && !s_axi_bvalid) begin
                 s_axi_wready <= 1'b1;
@@ -157,7 +167,7 @@ module uart16550_axilite (
             if (s_axi_arvalid && s_axi_arready) begin
                 s_axi_arready <= 1'b0;
                 s_axi_rvalid  <= 1'b1;
-                s_axi_rdata   <= {4{reg_rd_data}};
+                s_axi_rdata   <= reg_rd_word;
                 s_axi_rresp   <= 2'b00; // OKAY
             end else if (s_axi_rvalid && s_axi_rready) begin
                 s_axi_rvalid  <= 1'b0;
@@ -193,8 +203,9 @@ module uart16550_axilite (
     // =========================================================================
     // 3. 16x Baud Rate Generator
     // =========================================================================
-    wire        dll_wr      = reg_wr_en && (reg_wr_addr == 3'd0) && dlab;
-    wire        dlm_wr      = reg_wr_en && (reg_wr_addr == 3'd1) && dlab;
+    wire        dll_wr      = wr_r0 && dlab;
+    wire        dlm_wr      = wr_r1 && dlab;
+    wire        ier_wr      = wr_r1 && !dlab;
     wire [15:0] divisor_eff = ({dlm, dll} == 16'd0) ? 16'd1 : {dlm, dll};
     reg  [15:0] baud_cnt;
     reg         baud_tick;
@@ -233,12 +244,12 @@ module uart16550_axilite (
     wire [10:0] rx_head = rx_fifo[rx_rptr];
     wire [7:0]  rbr_val = (rx_count > 5'd0) ? rx_head[7:0] : 8'h00;
 
-    wire tx_push     = reg_wr_en && (reg_wr_addr == 3'd0) && !dlab;
-    wire rx_pop      = reg_rd_en && (reg_rd_addr == 3'd0) && !dlab && (rx_count > 5'd0);
-    wire fcr_write   = reg_wr_en && (reg_wr_addr == 3'd2);
-    wire fcr_toggle  = fcr_write && (reg_wr_data[0] != fcr_fifo_en);
-    wire rx_fifo_clr = fcr_toggle || (fcr_write && reg_wr_data[0] && reg_wr_data[1]);
-    wire tx_fifo_clr = fcr_toggle || (fcr_write && reg_wr_data[0] && reg_wr_data[2]);
+    wire tx_push     = wr_r0 && !dlab;
+    wire rx_pop      = reg_rd_valid && (reg_rd_addr == 3'd0) && !dlab && (rx_count > 5'd0);
+    wire fcr_write   = wr_r2;
+    wire fcr_toggle  = fcr_write && (wr_lane2[0] != fcr_fifo_en);
+    wire rx_fifo_clr = fcr_toggle || (fcr_write && wr_lane2[0] && wr_lane2[1]);
+    wire tx_fifo_clr = fcr_toggle || (fcr_write && wr_lane2[0] && wr_lane2[2]);
 
     // =========================================================================
     // 5. Serial Transmitter (TX Shift Register)
@@ -656,26 +667,33 @@ module uart16550_axilite (
     wire [7:0] iir_val = {fcr_fifo_en, fcr_fifo_en, 2'b00, iir_id};
     assign irq = (iir_id != 4'b0001);
 
-    // Register read mux
+    // Register read word mux (natural 32-bit lanes; RAZ for offsets 8..15)
     always @(*) begin
-        case (reg_rd_addr)
-            3'd0: reg_rd_data = dlab ? dll : rbr_val;
-            3'd1: reg_rd_data = dlab ? dlm : {4'b0000, ier};
-            3'd2: reg_rd_data = iir_val;
-            3'd3: reg_rd_data = lcr;
-            3'd4: reg_rd_data = {3'b000, mcr};
-            3'd5: reg_rd_data = lsr_val;
-            3'd6: reg_rd_data = msr_val;
-            3'd7: reg_rd_data = scr;
-        endcase
+        if (s_axi_araddr[3]) begin
+            reg_rd_word = 32'h0000_0000;
+        end else if (!s_axi_araddr[2]) begin
+            reg_rd_word = {
+                lcr,
+                iir_val,
+                (dlab ? dlm : {4'b0000, ier}),
+                (dlab ? dll : rbr_val)
+            };
+        end else begin
+            reg_rd_word = {
+                scr,
+                msr_val,
+                lsr_val,
+                {3'b000, mcr}
+            };
+        end
     end
 
     // =========================================================================
     // 8. Register Writes, FIFO State Updates, and Status Clear Logic
     // =========================================================================
-    wire lsr_read = reg_rd_en && (reg_rd_addr == 3'd5);
-    wire msr_read = reg_rd_en && (reg_rd_addr == 3'd6);
-    wire iir_read = reg_rd_en && (reg_rd_addr == 3'd2);
+    wire lsr_read = reg_rd_valid && (reg_rd_addr == 3'd5);
+    wire msr_read = reg_rd_valid && (reg_rd_addr == 3'd6);
+    wire iir_read = reg_rd_valid && (reg_rd_addr == 3'd2);
 
     wire [4:0] fifo_max         = fcr_fifo_en ? 5'd16 : 5'd1;
     wire       rx_push_has_err  = |rx_push_entry[10:8];
@@ -718,35 +736,33 @@ module uart16550_axilite (
             thre_ip      <= 1'b1;
         end else begin
             // -----------------------------------------------------------------
-            // Control Register Writes
+            // Control Register Writes (per-lane WSTRB enables)
             // -----------------------------------------------------------------
-            if (reg_wr_en) begin
-                case (reg_wr_addr)
-                    3'd0: begin
-                        if (dlab) begin
-                            dll <= reg_wr_data;
-                        end
-                    end
-                    3'd1: begin
-                        if (dlab) begin
-                            dlm <= reg_wr_data;
-                        end else begin
-                            ier <= reg_wr_data[3:0];
-                        end
-                    end
-                    3'd2: begin
-                        fcr_fifo_en <= reg_wr_data[0];
-                        if (reg_wr_data[0]) begin
-                            fcr_rx_trig <= reg_wr_data[7:6];
-                        end else begin
-                            fcr_rx_trig <= 2'b00;
-                        end
-                    end
-                    3'd3: lcr <= reg_wr_data;
-                    3'd4: mcr <= reg_wr_data[4:0];
-                    3'd7: scr <= reg_wr_data;
-                    default: ;
-                endcase
+            if (dll_wr) begin
+                dll <= wr_lane0;
+            end
+            if (dlm_wr) begin
+                dlm <= wr_lane1;
+            end
+            if (ier_wr) begin
+                ier <= wr_lane1[3:0];
+            end
+            if (fcr_write) begin
+                fcr_fifo_en <= wr_lane2[0];
+                if (wr_lane2[0]) begin
+                    fcr_rx_trig <= wr_lane2[7:6];
+                end else begin
+                    fcr_rx_trig <= 2'b00;
+                end
+            end
+            if (wr_r3) begin
+                lcr <= wr_lane3;
+            end
+            if (wr_r4) begin
+                mcr <= wr_lane0[4:0];
+            end
+            if (wr_r7) begin
+                scr <= wr_lane3;
             end
 
             // -----------------------------------------------------------------
@@ -760,11 +776,11 @@ module uart16550_axilite (
                 case ({tx_push, tx_pop})
                     2'b10: begin
                         if (tx_count < fifo_max) begin
-                            tx_fifo[tx_wptr] <= reg_wr_data;
+                            tx_fifo[tx_wptr] <= wr_lane0;
                             tx_wptr          <= tx_wptr + 4'd1;
                             tx_count         <= tx_count + 5'd1;
                         end else if (!fcr_fifo_en) begin
-                            tx_fifo[tx_rptr] <= reg_wr_data;
+                            tx_fifo[tx_rptr] <= wr_lane0;
                         end
                     end
                     2'b01: begin
@@ -772,7 +788,7 @@ module uart16550_axilite (
                         tx_count <= tx_count - 5'd1;
                     end
                     2'b11: begin
-                        tx_fifo[tx_wptr] <= reg_wr_data;
+                        tx_fifo[tx_wptr] <= wr_lane0;
                         tx_wptr          <= tx_wptr + 4'd1;
                         tx_rptr          <= tx_rptr + 4'd1;
                     end
@@ -791,8 +807,7 @@ module uart16550_axilite (
             end else if (tx_pop && (tx_count == 5'd1)) begin
                 // TX FIFO just became empty
                 thre_ip <= 1'b1;
-            end else if (reg_wr_en && (reg_wr_addr == 3'd1) && !dlab &&
-                         reg_wr_data[1] && !ier[1] && (tx_count == 5'd0)) begin
+            end else if (ier_wr && wr_lane1[1] && !ier[1] && (tx_count == 5'd0)) begin
                 // IER[1] (ETBEI) enabled while TX FIFO is empty
                 thre_ip <= 1'b1;
             end else if (iir_read && (iir_id == 4'b0010)) begin

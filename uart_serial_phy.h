@@ -18,6 +18,7 @@
 #include <cinttypes>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <deque>
 #include <string>
 
@@ -218,7 +219,7 @@ private:
                     wait(bt);
                 }
 
-                // Stop bit (1) + 1/2 bit guard
+                // Stop bit (1)
                 rxd.write(true);
                 wait(bt);
             }
@@ -285,6 +286,7 @@ public:
           bridge_init_sk("bridge_init_sk")
     {
         // Default modem status inputs (active-low): CTS & DSR active, RI & DCD inactive
+        rst_n.write(false);
         sig_cts_n.write(false);
         sig_dsr_n.write(false);
         sig_ri_n.write(true);
@@ -369,6 +371,25 @@ private:
     {
         if (bar_nr < 0 || static_cast<unsigned int>(bar_nr) >= bar.size()) {
             trans.set_response_status(tlm::TLM_ADDRESS_ERROR_RESPONSE);
+            return;
+        }
+
+        uint64_t addr = trans.get_address();
+        unsigned int len = trans.get_data_length();
+
+        // Guard beyond the 4-bit AXI4-Lite slave address window [0..15] to prevent
+        // silent address truncation / modulo-16 aliasing into UART registers.
+        if (addr >= 16ULL) {
+            if (trans.is_read() && trans.get_data_ptr() != nullptr) {
+                std::memset(trans.get_data_ptr(), 0, len);
+            }
+            trans.set_response_status(tlm::TLM_OK_RESPONSE);
+            return;
+        }
+
+        // With aligner disabled, reject transactions that exceed or cross a 32-bit word.
+        if (len == 0 || len > 4 || ((addr & 3ULL) + len) > 4ULL) {
+            trans.set_response_status(tlm::TLM_BURST_ERROR_RESPONSE);
             return;
         }
 
