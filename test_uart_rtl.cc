@@ -17,6 +17,7 @@
 //  12. LSR PE/FE/BI, RXFE, and RLS IRQ clearing on LSR read & no sticky leak
 //  13. Dynamic baud rate switch (slow -> fast) baud_cnt reload
 //  14. TX start-bit width accuracy at divisor > 1 (9600 baud)
+//  15. FCR[2] TX FIFO clear boundary race at TX_STOP -> TX_START/TX_IDLE
 
 #define SC_INCLUDE_DYNAMIC_PROCESSES
 
@@ -94,7 +95,10 @@ public:
           passed(false),
           cur_test_fails(0),
           total_tests(0),
-          failed_tests(0)
+          failed_tests(0),
+          watch_fcr_race(false),
+          txd_at_negedge(true),
+          fcr_race_leaked(false)
     {
         rst.write(true);
 
@@ -111,6 +115,14 @@ public:
         checker.resetn(dut.rst_n);
         dut.axi_sigs.connect(checker);
 
+        SC_METHOD(sample_txd_negedge);
+        sensitive << dut.clk.negedge_event();
+        dont_initialize();
+
+        SC_METHOD(check_fcr_race_on_bvalid);
+        sensitive << dut.axi_sigs.bvalid.posedge_event();
+        dont_initialize();
+
         SC_THREAD(run_tests);
     }
 
@@ -119,6 +131,23 @@ private:
     int total_tests;
     int failed_tests;
     std::vector<std::string> failed_names;
+
+    // Monitors for TEST 15 (FCR[2] tx_fifo_clr boundary race)
+    bool watch_fcr_race;
+    bool txd_at_negedge;
+    bool fcr_race_leaked;
+
+    void sample_txd_negedge()
+    {
+        txd_at_negedge = dut.sig_txd.read();
+    }
+
+    void check_fcr_race_on_bvalid()
+    {
+        if (watch_fcr_race && txd_at_negedge && !dut.sig_txd.read()) {
+            fcr_race_leaked = true;
+        }
+    }
 
     // Always-enabled check helpers (unaffected by -DNDEBUG)
     void check_cond(bool cond, const char *file, int line, const char *msg)
@@ -791,6 +820,55 @@ private:
                    min_start_clks, max_start_clks);
             CHECK(min_start_clks >= 191 && max_start_clks <= 193,
                   "Start-bit width at div=12 must be 192 +- 1 clocks across all baud_cnt phases");
+
+            reset_uart_defaults();
+            end_test(tname);
+        }
+
+        // =====================================================================
+        // TEST 15: FCR[2] TX FIFO clear race at TX_STOP -> TX_START/TX_IDLE
+        // =====================================================================
+        {
+            const char *tname = "TEST 15 FCR[2] TX FIFO clear race at TX boundary";
+            begin_test(tname);
+            reset_uart_defaults();
+
+            fcr_race_leaked = false;
+            int leak_offset = -1;
+
+            // Sweep exact clock offsets around byte 1 completion (160 clocks at div=1)
+            for (int delay_clks = 150; delay_clks <= 162; delay_clks++) {
+                CHECK(wait_temt(sc_time(1, SC_MS)), "wait idle before race trial");
+                reg_write(UART_FCR, 0x07);
+
+                // Write byte 1 (0xFF -> txd stays HIGH for 8 data bits + stop bit = 144 clks)
+                reg_write(UART_TX, 0xFF);
+                if (!dut.sig_txd.read()) {
+                    wait(dut.sig_txd.posedge_event());
+                }
+                // Now at clock 16 of byte 1; queue byte 2 in TX FIFO
+                reg_write(UART_TX, 0x00);
+
+                int wait_more = delay_clks - 16 - 4;
+                for (int c = 0; c < wait_more; c++) {
+                    wait(dut.clk.posedge_event());
+                }
+
+                fcr_race_leaked = false;
+                watch_fcr_race = true;
+                reg_write(UART_FCR, 0x05); // FIFO enable + TX FIFO clear
+                watch_fcr_race = false;
+
+                if (fcr_race_leaked) {
+                    leak_offset = delay_clks;
+                    printf("    [INFO] Flushed byte leaked into TX_START at delay_clks=%d!\n", delay_clks);
+                    break;
+                }
+                wait(200, SC_US);
+            }
+
+            CHECK(leak_offset == -1,
+                  "FCR[2] TX FIFO clear at TX boundary must NOT leak a flushed byte onto txd");
 
             reset_uart_defaults();
             end_test(tname);
