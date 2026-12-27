@@ -2,24 +2,27 @@
 //
 // Standalone SystemC + Verilator Unit Test for NS16550A AXI4-Lite RTL
 //
-// Verifies every behavior relied upon by Linux 8250_pci / 8250_port:
-//   1. AXI4-Lite protocol compliance via Xilinx AXILiteProtocolChecker
-//   2. Scratchpad (SCR) read/write (16450/16550A check)
-//   3. MCR LOOP=1 -> MSR[7:4] modem status loopback probe
-//   4. FCR enable -> IIR[7:6]=2'b11 (16550A identification)
-//   5. Internal serial loopback (MCR[4]=1): TX shift -> RX shift -> RBR
-//   6. THRE interrupt set on IER[1] enable and clear on IIR read
-//   7. External pin-level TX/RX (txd -> UartSerialPhy -> rxd) with
-//      16-byte FIFO burst (>16 bytes), RDA trigger IRQ, and CTI timeout IRQ.
+// Verifies behaviors relied upon by Linux 8250_pci / 8250_port and NS16550A:
+//   1. Scratchpad (SCR) read/write (16450/16550A check)
+//   2. MCR LOOP=1 -> MSR[7:4] modem status loopback probe
+//   3. FCR enable -> IIR[7:6]=2'b11 (16550A identification) & DLL/DLM readback
+//   4. Internal serial loopback (MCR[4]=1): TX shift -> RX shift -> RBR
+//   5. THRE interrupt set on IER[1] enable and clear on IIR read
+//   6. External pin-level TX/RX with real 16-byte TX FIFO burst & RDA IRQ
+//   7. Short reply CTI Character Timeout IRQ
+//   8. RX FIFO 16-byte full capacity, 17th-byte Overrun (OE), & 16450 mode
+//   9. Non-8N1 frame formats (5/6/7-bit, Odd/Even/Mark/Space parity, 1.5/2 stop)
+//  10. Interrupt priority arbitration (RDA > THRE > MSI)
 
 #define SC_INCLUDE_DYNAMIC_PROCESSES
 
-#include <cassert>
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <vector>
 
 #include "systemc.h"
 #include "tlm.h"
@@ -82,10 +85,15 @@ public:
           ats_inv_sk("ats_inv_sk"),
           rst("rst"),
           irq_sig("irq_sig"),
-          dut("dut", 115200, true, true),
+          dut("dut", 115200, true, false),
           checker("checker", make_pc_cfg()),
-          passed(false)
+          passed(false),
+          cur_test_fails(0),
+          total_tests(0),
+          failed_tests(0)
     {
+        rst.write(true);
+
         bar0_sk.bind(dut.bar[0]);
         cfg_sk.bind(dut.config);
         dut.dma.bind(dma_sk);
@@ -103,42 +111,112 @@ public:
     }
 
 private:
-    uint8_t reg_read(uint64_t offset)
+    int cur_test_fails;
+    int total_tests;
+    int failed_tests;
+    std::vector<std::string> failed_names;
+
+    // Always-enabled check helpers (unaffected by -DNDEBUG)
+    void check_cond(bool cond, const char *file, int line, const char *msg)
     {
-        uint8_t val = 0;
+        if (!cond) {
+            cur_test_fails++;
+            printf("  [FAIL] %s:%d: %s\n", file, line, msg);
+        }
+    }
+
+    void check_eq_u8(uint8_t got, uint8_t exp, const char *file, int line, const char *expr)
+    {
+        if (got != exp) {
+            cur_test_fails++;
+            printf("  [FAIL] %s:%d: %s -> got 0x%02x, expected 0x%02x\n",
+                   file, line, expr, got, exp);
+        }
+    }
+
+    void begin_test(const char *name)
+    {
+        cur_test_fails = 0;
+        total_tests++;
+        printf("\n[%s]\n", name);
+    }
+
+    void end_test(const char *name)
+    {
+        if (cur_test_fails == 0) {
+            printf("  -> PASS\n");
+        } else {
+            failed_tests++;
+            failed_names.push_back(name);
+            printf("  -> FAIL (%d check(s) failed)\n", cur_test_fails);
+        }
+    }
+
+#define CHECK(cond, msg) check_cond((cond), __FILE__, __LINE__, (msg))
+#define CHECK_EQ8(got, exp, expr) check_eq_u8((got), (exp), __FILE__, __LINE__, (expr))
+
+    tlm::tlm_response_status bus_access(tlm::tlm_command cmd,
+                                        uint64_t offset,
+                                        uint8_t *data,
+                                        unsigned int len,
+                                        uint8_t *be = nullptr,
+                                        unsigned int be_len = 0)
+    {
         tlm::tlm_generic_payload tr;
         sc_time delay = SC_ZERO_TIME;
 
-        tr.set_command(tlm::TLM_READ_COMMAND);
+        tr.set_command(cmd);
         tr.set_address(offset);
-        tr.set_data_ptr(&val);
-        tr.set_data_length(1);
-        tr.set_streaming_width(1);
-        tr.set_byte_enable_ptr(nullptr);
+        tr.set_data_ptr(data);
+        tr.set_data_length(len);
+        tr.set_streaming_width(len);
+        tr.set_byte_enable_ptr(be);
+        tr.set_byte_enable_length(be_len);
         tr.set_dmi_allowed(false);
         tr.set_response_status(tlm::TLM_INCOMPLETE_RESPONSE);
 
         bar0_sk->b_transport(tr, delay);
-        assert(tr.get_response_status() == tlm::TLM_OK_RESPONSE);
+        return tr.get_response_status();
+    }
+
+    uint8_t reg_read(uint64_t offset)
+    {
+        uint8_t val = 0;
+        auto resp = bus_access(tlm::TLM_READ_COMMAND, offset, &val, 1);
+        CHECK(resp == tlm::TLM_OK_RESPONSE, "reg_read TLM_OK_RESPONSE");
         return val;
     }
 
     void reg_write(uint64_t offset, uint8_t val)
     {
-        tlm::tlm_generic_payload tr;
-        sc_time delay = SC_ZERO_TIME;
+        auto resp = bus_access(tlm::TLM_WRITE_COMMAND, offset, &val, 1);
+        CHECK(resp == tlm::TLM_OK_RESPONSE, "reg_write TLM_OK_RESPONSE");
+    }
 
-        tr.set_command(tlm::TLM_WRITE_COMMAND);
-        tr.set_address(offset);
-        tr.set_data_ptr(&val);
-        tr.set_data_length(1);
-        tr.set_streaming_width(1);
-        tr.set_byte_enable_ptr(nullptr);
-        tr.set_dmi_allowed(false);
-        tr.set_response_status(tlm::TLM_INCOMPLETE_RESPONSE);
+    void reset_uart_defaults()
+    {
+        reg_write(UART_IER, 0x00);
+        reg_write(UART_MCR, 0x00);
+        reg_write(UART_LCR, 0x83);
+        reg_write(UART_DLL, 0x01);
+        reg_write(UART_DLM, 0x00);
+        reg_write(UART_LCR, 0x03);
+        reg_write(UART_FCR, 0x07); // Enable + clear TX/RX FIFOs
+        (void)reg_read(UART_LSR);
+        (void)reg_read(UART_MSR);
+        (void)reg_read(UART_IIR);
+    }
 
-        bar0_sk->b_transport(tr, delay);
-        assert(tr.get_response_status() == tlm::TLM_OK_RESPONSE);
+    bool wait_temt(sc_time timeout)
+    {
+        sc_time deadline = sc_time_stamp() + timeout;
+        while (sc_time_stamp() < deadline) {
+            if (reg_read(UART_LSR) & 0x40) {
+                return true;
+            }
+            wait(20, SC_US);
+        }
+        return (reg_read(UART_LSR) & 0x40) != 0;
     }
 
     void run_tests()
@@ -149,155 +227,331 @@ private:
         rst.write(false);
         wait(5, SC_US);
 
-        // 1. Scratchpad register check (Linux 8250 autoconfig)
-        printf("[TEST 1] SCR register probe...\n");
-        reg_write(UART_SCR, 0xA5);
-        assert(reg_read(UART_SCR) == 0xA5);
-        reg_write(UART_SCR, 0x5A);
-        assert(reg_read(UART_SCR) == 0x5A);
-        printf("  PASS\n");
-
-        // 2. MCR LOOP modem status probe (Linux 8250 autoconfig)
-        printf("[TEST 2] MCR->MSR loopback probe...\n");
-        reg_write(UART_MCR, 0x10); // LOOP=1, all modem outputs 0
-        assert((reg_read(UART_MSR) & 0xF0) == 0x00);
-        reg_write(UART_MCR, 0x1E); // LOOP=1, RTS|OUT1|OUT2=1, DTR=0 (Linux 8250 probe)
-        assert((reg_read(UART_MSR) & 0xF0) == 0xD0);
-        reg_write(UART_MCR, 0x1F); // LOOP=1, DTR|RTS|OUT1|OUT2=1
-        assert((reg_read(UART_MSR) & 0xF0) == 0xF0);
-        reg_write(UART_MCR, 0x00);
-        printf("  PASS\n");
-
-        // 3. 16550A FIFO identification (FCR -> IIR[7:6] == 2'b11)
-        printf("[TEST 3] 16550A FIFO identification...\n");
-        reg_write(UART_FCR, 0x01);
-        uint8_t iir = reg_read(UART_IIR);
-        assert((iir & 0xC0) == 0xC0);
-        assert((iir & 0x20) == 0x00); // Not 64-byte 16750
-        reg_write(UART_FCR, 0x07);    // Clear FIFOs
-        printf("  PASS (IIR=0x%02x)\n", iir);
-
-        // 4. Configure 115200 8N1 (DLL=1, DLM=0, LCR=0x03)
-        reg_write(UART_LCR, 0x83); // DLAB=1, 8N1
-        reg_write(UART_DLL, 0x01);
-        reg_write(UART_DLM, 0x00);
-        assert(reg_read(UART_DLL) == 0x01);
-        assert(reg_read(UART_DLM) == 0x00);
-        reg_write(UART_LCR, 0x03); // DLAB=0, 8N1
-
-        // 5. Internal serial loopback test (Linux 8250 startup check)
-        printf("[TEST 4] Internal serial loopback (MCR[4]=1)...\n");
-        reg_write(UART_MCR, 0x1A); // LOOP | OUT2 | RTS
-        reg_write(UART_TX, 0x5A);
-        wait(200, SC_US);
-        uint8_t lsr = reg_read(UART_LSR);
-        assert((lsr & 0x01) == 0x01); // DR set
-        uint8_t lb = reg_read(UART_RX);
-        assert(lb == 0x5A);
-        reg_write(UART_MCR, 0x0B); // Normal mode, DTR|RTS|OUT2
-        printf("  PASS (loopback rx=0x%02x)\n", lb);
-
-        // 6. THRE interrupt set on IER[1] enable & clear on IIR read
-        printf("[TEST 5] THRE IRQ set/clear semantics...\n");
-        assert(!irq_sig.read());
-        reg_write(UART_IER, 0x02); // Enable THRI while TX empty
-        assert(irq_sig.read());
-        uint8_t iir1 = reg_read(UART_IIR);
-        assert((iir1 & 0x0F) == 0x02); // THRE pending
-        assert(!irq_sig.read());       // Cleared by reading IIR!
-        uint8_t iir2 = reg_read(UART_IIR);
-        assert((iir2 & 0x0F) == 0x01); // No IRQ pending
-        reg_write(UART_IER, 0x00);
-        printf("  PASS (IIR1=0x%02x, IIR2=0x%02x)\n", iir1, iir2);
-
-        // 7. External pin-level TX/RX with 16-byte FIFO + RDA + CTI interrupts
-        printf("[TEST 6] Pin-level TXD->PHY->RXD (24 bytes > 16B FIFO, RDA + CTI IRQ)...\n");
-        reg_write(UART_FCR, 0x87); // Enable FIFO, clear TX/RX, RX trigger = 8 bytes
-        reg_write(UART_IER, 0x05); // Enable RDA/CTI + RLS
-
-        const std::string tx_msg = "PING:RTL_16550A_TEST_01\n";
-        const std::string expected_rx = "PONG:RTL_16550A_TEST_01\n";
-
-        // Send all bytes using TX FIFO + THRE polling
-        for (size_t i = 0; i < tx_msg.size(); i++) {
-            while (!(reg_read(UART_LSR) & 0x20)) { // Wait THRE
-                wait(20, SC_US);
-            }
-            reg_write(UART_TX, static_cast<uint8_t>(tx_msg[i]));
+        // =====================================================================
+        // TEST 1: Scratchpad register check (Linux 8250 autoconfig)
+        // =====================================================================
+        {
+            const char *tname = "TEST 1 SCR register probe";
+            begin_test(tname);
+            reg_write(UART_SCR, 0xA5);
+            CHECK_EQ8(reg_read(UART_SCR), 0xA5, "SCR == 0xA5");
+            reg_write(UART_SCR, 0x5A);
+            CHECK_EQ8(reg_read(UART_SCR), 0x5A, "SCR == 0x5A");
+            end_test(tname);
         }
 
-        // Receive reply using real IRQ (RDA + CTI)
-        std::string rx_got;
-        bool saw_rda = false;
-        bool saw_cti = false;
-        sc_time deadline = sc_time_stamp() + sc_time(20, SC_MS);
-
-        while (rx_got.size() < expected_rx.size() && sc_time_stamp() < deadline) {
-            if (!irq_sig.read()) {
-                wait(sc_time(1, SC_MS), irq_sig.posedge_event());
-            }
-            if (!irq_sig.read()) {
-                continue;
-            }
-            uint8_t cur_iir = reg_read(UART_IIR) & 0x0F;
-            if (cur_iir == 0x04) {
-                saw_rda = true;
-            } else if (cur_iir == 0x0C) {
-                saw_cti = true;
-            }
-            while (reg_read(UART_LSR) & 0x01) {
-                rx_got.push_back(static_cast<char>(reg_read(UART_RX)));
-            }
+        // =====================================================================
+        // TEST 2: MCR LOOP modem status probe (Linux 8250 autoconfig)
+        // =====================================================================
+        {
+            const char *tname = "TEST 2 MCR->MSR loopback probe";
+            begin_test(tname);
+            reg_write(UART_MCR, 0x10); // LOOP=1, all modem outputs 0
+            CHECK_EQ8(reg_read(UART_MSR) & 0xF0, 0x00, "MCR=0x10 -> MSR[7:4]==0x00");
+            reg_write(UART_MCR, 0x1E); // LOOP=1, RTS|OUT1|OUT2=1, DTR=0
+            CHECK_EQ8(reg_read(UART_MSR) & 0xF0, 0xD0, "MCR=0x1E -> MSR[7:4]==0xD0");
+            reg_write(UART_MCR, 0x1F); // LOOP=1, DTR|RTS|OUT1|OUT2=1
+            CHECK_EQ8(reg_read(UART_MSR) & 0xF0, 0xF0, "MCR=0x1F -> MSR[7:4]==0xF0");
+            reg_write(UART_MCR, 0x00);
+            (void)reg_read(UART_MSR);
+            end_test(tname);
         }
 
-        printf("  Received (%zu bytes): \"%s\" (saw_rda=%d, saw_cti=%d)\n",
-               rx_got.size(), rx_got.c_str(), saw_rda, saw_cti);
-        assert(rx_got == expected_rx);
-        assert(saw_rda);
-        assert(!irq_sig.read());
+        // =====================================================================
+        // TEST 3: 16550A FIFO identification & DLL/DLM readback
+        // =====================================================================
+        {
+            const char *tname = "TEST 3 16550A FIFO identification & DLL/DLM";
+            begin_test(tname);
+            reg_write(UART_FCR, 0x01);
+            uint8_t iir = reg_read(UART_IIR);
+            CHECK_EQ8(iir & 0xC0, 0xC0, "IIR[7:6] == 2'b11 (FIFO enabled)");
+            CHECK_EQ8(iir & 0x20, 0x00, "IIR[5] == 0 (not 64B 16750)");
+            reg_write(UART_FCR, 0x07);
 
-        // Short 3-byte reply ("OK\n") to guarantee CTI timeout interrupt fires!
-        printf("[TEST 7] Short reply CTI Character Timeout IRQ...\n");
-        const std::string short_tx = "SHORT\n";
-        for (char c : short_tx) {
+            // Configure 115200 8N1
+            reg_write(UART_LCR, 0x83);
+            reg_write(UART_DLL, 0x01);
+            reg_write(UART_DLM, 0x00);
+            CHECK_EQ8(reg_read(UART_DLL), 0x01, "DLL == 0x01");
+            CHECK_EQ8(reg_read(UART_DLM), 0x00, "DLM == 0x00");
+            reg_write(UART_LCR, 0x03);
+            end_test(tname);
+        }
+
+        // =====================================================================
+        // TEST 4: Internal serial loopback (MCR[4]=1)
+        // =====================================================================
+        {
+            const char *tname = "TEST 4 Internal serial loopback (MCR[4]=1)";
+            begin_test(tname);
+            reg_write(UART_MCR, 0x1A); // LOOP | OUT2 | RTS
+            reg_write(UART_TX, 0x5A);
+            wait(200, SC_US);
+            CHECK(dut.sig_txd.read(), "external txd must stay high during LOOP");
+            uint8_t lsr = reg_read(UART_LSR);
+            CHECK_EQ8(lsr & 0x1F, 0x01, "LSR DR=1 and no error bits");
+            uint8_t lb = reg_read(UART_RX);
+            CHECK_EQ8(lb, 0x5A, "loopback rx == 0x5A");
+            CHECK_EQ8(reg_read(UART_LSR) & 0x01, 0x00, "DR cleared after RBR read");
+            reg_write(UART_MCR, 0x0B);
+            end_test(tname);
+        }
+
+        // =====================================================================
+        // TEST 5: THRE IRQ set on IER[1] enable & clear on IIR read
+        // =====================================================================
+        {
+            const char *tname = "TEST 5 THRE IRQ set/clear semantics";
+            begin_test(tname);
+            CHECK(!irq_sig.read(), "irq initially low");
+            reg_write(UART_IER, 0x02); // Enable THRI while TX empty
+            CHECK(irq_sig.read(), "irq high on IER[1] enable while THRE=1");
+            uint8_t iir1 = reg_read(UART_IIR);
+            CHECK_EQ8(iir1 & 0x0F, 0x02, "IIR reports THRE (0x02)");
+            CHECK(!irq_sig.read(), "irq cleared after reading IIR");
+            uint8_t iir2 = reg_read(UART_IIR);
+            CHECK_EQ8(iir2 & 0x0F, 0x01, "IIR reports no IRQ pending (0x01)");
+            reg_write(UART_IER, 0x00);
+            end_test(tname);
+        }
+
+        // =====================================================================
+        // TEST 6: Pin-level TXD->PHY->RXD with REAL 16-byte TX FIFO burst & RDA
+        // =====================================================================
+        {
+            const char *tname = "TEST 6 Pin-level 16B TX FIFO burst + RDA IRQ";
+            begin_test(tname);
+            reg_write(UART_FCR, 0x87); // Enable FIFO, clear TX/RX, RX trigger = 8
+            reg_write(UART_IER, 0x05); // Enable RDA/CTI + RLS
+
+            const std::string tx_msg = "PING:RTL_16550A_TEST_01\n";
+            const std::string expected_rx = "PONG:RTL_16550A_TEST_01\n";
+
+            // True 16-byte FIFO burst writes (matches Linux 8250 tx_loadsz=16)
+            size_t sent = 0;
+            bool saw_thre_low = false;
+            bool saw_temt_low_while_thre_high = false;
+            while (sent < tx_msg.size()) {
+                while (!(reg_read(UART_LSR) & 0x20)) {
+                    wait(20, SC_US);
+                }
+                size_t burst = std::min<size_t>(16, tx_msg.size() - sent);
+                for (size_t k = 0; k < burst; k++) {
+                    reg_write(UART_TX, static_cast<uint8_t>(tx_msg[sent++]));
+                }
+                if (burst >= 2 && !(reg_read(UART_LSR) & 0x20)) {
+                    saw_thre_low = true;
+                }
+            }
+            CHECK(saw_thre_low, "THRE must drop to 0 during 16B TX FIFO burst");
+
+            sc_time tx_wait_end = sc_time_stamp() + sc_time(5, SC_MS);
+            while (sc_time_stamp() < tx_wait_end) {
+                uint8_t lsr = reg_read(UART_LSR);
+                if ((lsr & 0x20) && !(lsr & 0x40)) {
+                    saw_temt_low_while_thre_high = true;
+                }
+                if (lsr & 0x40) {
+                    break;
+                }
+                wait(10, SC_US);
+            }
+            CHECK(saw_temt_low_while_thre_high, "THRE must assert before TEMT while TSR shifts last byte");
+
+            std::string rx_got;
+            bool saw_rda = false;
+            sc_time deadline = sc_time_stamp() + sc_time(20, SC_MS);
+            while (rx_got.size() < expected_rx.size() && sc_time_stamp() < deadline) {
+                if (!irq_sig.read()) {
+                    wait(sc_time(1, SC_MS), irq_sig.posedge_event());
+                }
+                if (!irq_sig.read()) {
+                    continue;
+                }
+                uint8_t cur_iir = reg_read(UART_IIR) & 0x0F;
+                if (cur_iir == 0x04) {
+                    saw_rda = true;
+                }
+                while (reg_read(UART_LSR) & 0x01) {
+                    rx_got.push_back(static_cast<char>(reg_read(UART_RX)));
+                }
+            }
+
+            CHECK(rx_got == expected_rx, "24-byte reply matches expected");
+            CHECK(saw_rda, "RDA IRQ observed");
+            CHECK(!irq_sig.read(), "IRQ deasserted after draining RX FIFO");
+            end_test(tname);
+        }
+
+        // =====================================================================
+        // TEST 7: Short reply CTI Character Timeout IRQ (own saw_cti flag)
+        // =====================================================================
+        {
+            const char *tname = "TEST 7 Short reply CTI Character Timeout IRQ";
+            begin_test(tname);
+            const std::string short_tx = "SHORT\n";
             while (!(reg_read(UART_LSR) & 0x20)) {
                 wait(20, SC_US);
             }
-            reg_write(UART_TX, static_cast<uint8_t>(c));
+            for (char c : short_tx) {
+                reg_write(UART_TX, static_cast<uint8_t>(c));
+            }
+
+            std::string short_rx;
+            bool saw_cti = false;
+            sc_time deadline = sc_time_stamp() + sc_time(10, SC_MS);
+            while (short_rx.size() < 3 && sc_time_stamp() < deadline) {
+                if (!irq_sig.read()) {
+                    wait(sc_time(1, SC_MS), irq_sig.posedge_event());
+                }
+                if (!irq_sig.read()) {
+                    continue;
+                }
+                uint8_t cur_iir = reg_read(UART_IIR) & 0x0F;
+                if (cur_iir == 0x0C) {
+                    saw_cti = true;
+                }
+                while (reg_read(UART_LSR) & 0x01) {
+                    short_rx.push_back(static_cast<char>(reg_read(UART_RX)));
+                }
+            }
+            CHECK(short_rx == "OK\n", "short reply == \"OK\\n\"");
+            CHECK(saw_cti, "CTI IRQ (0x0C) observed");
+            CHECK(!irq_sig.read(), "IRQ deasserted after draining RX FIFO");
+            end_test(tname);
         }
 
-        std::string short_rx;
-        deadline = sc_time_stamp() + sc_time(10, SC_MS);
-        while (short_rx.size() < 3 && sc_time_stamp() < deadline) {
-            if (!irq_sig.read()) {
-                wait(sc_time(1, SC_MS), irq_sig.posedge_event());
+        // =====================================================================
+        // TEST 8: RX FIFO 16-byte capacity, 17th-byte Overrun (OE), & 16450 mode
+        // =====================================================================
+        {
+            const char *tname = "TEST 8 RX FIFO 16B full + Overrun (OE) + 16450 non-FIFO mode";
+            begin_test(tname);
+            reset_uart_defaults();
+
+            reg_write(UART_FCR, 0xC7); // Trigger level = 14
+            reg_write(UART_IER, 0x05); // RDA + RLS
+
+            for (int i = 0; i < 17; i++) {
+                dut.phy.queue_rx_byte(static_cast<uint8_t>(0x30 + i));
             }
-            if (!irq_sig.read()) {
-                continue;
+            wait(2200, SC_US);
+
+            CHECK(irq_sig.read(), "IRQ asserted on RX overrun + full");
+            CHECK_EQ8(reg_read(UART_IIR) & 0x0F, 0x06, "RLS (OE) has priority over RDA");
+            uint8_t lsr_oe = reg_read(UART_LSR);
+            CHECK((lsr_oe & 0x02) != 0, "LSR.OE set on 17th byte");
+            CHECK_EQ8(reg_read(UART_LSR) & 0x02, 0x00, "LSR.OE cleared after LSR read");
+            CHECK_EQ8(reg_read(UART_IIR) & 0x0F, 0x04, "After OE cleared, IIR reports RDA (0x04)");
+
+            for (int i = 0; i < 16; i++) {
+                CHECK((reg_read(UART_LSR) & 0x01) != 0, "DR=1 while draining 16 bytes");
+                CHECK_EQ8(reg_read(UART_RX), static_cast<uint8_t>(0x30 + i), "FIFO byte matches");
             }
-            uint8_t cur_iir = reg_read(UART_IIR) & 0x0F;
-            if (cur_iir == 0x0C) {
-                saw_cti = true;
-            }
-            while (reg_read(UART_LSR) & 0x01) {
-                short_rx.push_back(static_cast<char>(reg_read(UART_RX)));
-            }
+            CHECK_EQ8(reg_read(UART_LSR) & 0x01, 0x00, "RX FIFO empty after 16 reads");
+            CHECK(!irq_sig.read(), "IRQ cleared after draining RX FIFO");
+
+            // 16450 non-FIFO mode (FCR[0]=0)
+            reg_write(UART_FCR, 0x00);
+            CHECK_EQ8(reg_read(UART_IIR) & 0xC0, 0x00, "16450 mode: IIR[7:6] == 2'b00");
+            dut.phy.queue_rx_byte(0xAA);
+            dut.phy.queue_rx_byte(0xBB);
+            wait(400, SC_US);
+            uint8_t lsr_16450 = reg_read(UART_LSR);
+            CHECK((lsr_16450 & 0x03) == 0x03, "16450 mode: DR=1 and OE=1 on 2nd byte");
+            CHECK_EQ8(lsr_16450 & 0x80, 0x00, "16450 mode: LSR[7] (RXFE) always 0");
+            (void)reg_read(UART_RX);
+            CHECK_EQ8(reg_read(UART_LSR) & 0x01, 0x00, "16450 mode holds only 1 byte");
+
+            reset_uart_defaults();
+            end_test(tname);
         }
-        printf("  Received (%zu bytes): \"%s\" (saw_cti=%d)\n",
-               short_rx.size(), short_rx.c_str(), saw_cti);
-        assert(short_rx == "OK\n");
-        assert(saw_cti);
-        assert(!irq_sig.read());
+
+        // =====================================================================
+        // TEST 9: Non-8N1 frame formats (5/6/7-bit, Odd/Even/Mark/Space, 2 stop)
+        // =====================================================================
+        {
+            const char *tname = "TEST 9 Non-8N1 frame formats (5/6/7-bit, parities, 1.5/2 stop)";
+            begin_test(tname);
+            reset_uart_defaults();
+            reg_write(UART_MCR, 0x10); // Internal loopback
+
+            struct FrameCase {
+                uint8_t lcr;
+                uint8_t tx;
+                uint8_t expected_rx;
+                const char *desc;
+            };
+            const FrameCase cases[] = {
+                {0x00, 0xFF, 0x1F, "5N1 (5-bit mask 0x1F)"},
+                {0x04, 0x15, 0x15, "5N1.5 (5-bit, 1.5 stop)"},
+                {0x09, 0xFF, 0x3F, "6O1 (6-bit, Odd parity)"},
+                {0x1A, 0x55, 0x55, "7E1 (7-bit, Even parity)"},
+                {0x2B, 0xA5, 0xA5, "8M1 (8-bit, Mark parity)"},
+                {0x3F, 0x5A, 0x5A, "8S2 (8-bit, Space parity, 2 stop)"},
+            };
+
+            for (const auto &fc : cases) {
+                reg_write(UART_FCR, 0x07);
+                reg_write(UART_LCR, fc.lcr);
+                reg_write(UART_TX, fc.tx);
+                wait(250, SC_US);
+                uint8_t lsr = reg_read(UART_LSR);
+                CHECK((lsr & 0x1F) == 0x01, fc.desc);
+                uint8_t rx = reg_read(UART_RX);
+                CHECK_EQ8(rx, fc.expected_rx, fc.desc);
+            }
+
+            reset_uart_defaults();
+            end_test(tname);
+        }
+
+        // =====================================================================
+        // TEST 10: Interrupt priority arbitration (RDA > THRE > MSI)
+        // =====================================================================
+        {
+            const char *tname = "TEST 10 Interrupt priority arbitration (RDA > THRE > MSI)";
+            begin_test(tname);
+            reset_uart_defaults();
+
+            reg_write(UART_FCR, 0x07); // trigger = 1 byte
+            reg_write(UART_IER, 0x0F); // RDA | THRE | RLS | MSI
+
+            dut.sig_cts_n.write(true);
+            dut.phy.queue_rx_byte('Q');
+            wait(250, SC_US);
+
+            CHECK_EQ8(reg_read(UART_IIR) & 0x0F, 0x04, "RDA (0x04) beats THRE & MSI");
+            CHECK_EQ8(reg_read(UART_RX), 'Q', "Drain RX byte to clear RDA");
+            CHECK_EQ8(reg_read(UART_IIR) & 0x0F, 0x02, "THRE (0x02) still pending and beats MSI");
+            CHECK_EQ8(reg_read(UART_IIR) & 0x0F, 0x00, "MSI (0x00) reported after THRE cleared");
+            (void)reg_read(UART_MSR);
+            CHECK_EQ8(reg_read(UART_IIR) & 0x0F, 0x01, "No IRQ pending after MSR read");
+            CHECK(!irq_sig.read(), "IRQ deasserted");
+
+            dut.sig_cts_n.write(false);
+            wait(2, SC_US);
+            reset_uart_defaults();
+            end_test(tname);
+        }
 
         // Speed benchmark: advance 100 ms of simulated RTL time
         auto t0 = std::chrono::steady_clock::now();
         wait(100, SC_MS);
         auto t1 = std::chrono::steady_clock::now();
         double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-        printf("[BENCH] 100 ms RTL simulated time (~184k cycles) took %.1f ms wall time\n", ms);
+        printf("\n[BENCH] 100 ms RTL simulated time (~184k cycles) took %.1f ms wall time\n", ms);
 
-        passed = true;
-        printf("=== ALL 7 STANDALONE 16550A RTL UNIT TESTS PASSED ===\n");
+        printf("\n============================================================\n");
+        printf("SUMMARY: %d/%d tests passed, %d failed\n",
+               total_tests - failed_tests, total_tests, failed_tests);
+        for (const auto &fn : failed_names) {
+            printf("  FAILED: %s\n", fn.c_str());
+        }
+        printf("============================================================\n");
+
+        passed = (failed_tests == 0);
         sc_stop();
     }
 };
