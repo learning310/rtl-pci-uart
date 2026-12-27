@@ -33,12 +33,14 @@ using namespace sc_core;
 
 static VerilatedVcdSc *g_tfp = nullptr;
 static PciUart16550Rtl *g_uart = nullptr;
+static volatile sig_atomic_t g_stop_requested = 0;
 
 static void close_trace_and_summary()
 {
     if (g_tfp) {
         g_tfp->flush();
         g_tfp->close();
+        delete g_tfp;
         g_tfp = nullptr;
     }
     if (g_uart) {
@@ -52,10 +54,14 @@ static void close_trace_and_summary()
     }
 }
 
-static void sig_handler(int)
+// Strictly async-signal-safe handler: request graceful stop on first signal;
+// force immediate exit on second signal (e.g. if blocked in socket I/O).
+static void sig_handler(int sig)
 {
-    close_trace_and_summary();
-    _exit(0);
+    if (g_stop_requested) {
+        _exit(128 + sig);
+    }
+    g_stop_requested = 1;
 }
 
 SC_MODULE(PciUartCosimTop)
@@ -87,11 +93,13 @@ public:
     {
         tlm_utils::tlm_quantumkeeper::set_global_quantum(quantum);
 
+        rst.write(true);
         rp_pci_ep.rst(rst);
         uart.rst(rst);
         rp_pci_ep.bind(uart);
 
         SC_THREAD(pull_reset);
+        SC_THREAD(stop_watcher);
     }
 
 private:
@@ -100,6 +108,14 @@ private:
         rst.write(true);
         wait(2, SC_US);
         rst.write(false);
+    }
+
+    void stop_watcher()
+    {
+        while (!g_stop_requested) {
+            wait(100, SC_US);
+        }
+        sc_stop();
     }
 };
 
@@ -145,7 +161,12 @@ int sc_main(int argc, char *argv[])
             nr_io_bars = 1;
             nr_mmio_bars = 0;
         } else if (std::strcmp(argv[i], "--baud") == 0 && i + 1 < argc) {
-            baud = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10));
+            unsigned long parsed = strtoul(argv[++i], nullptr, 10);
+            if (parsed == 0 || parsed > 1843200UL) {
+                fprintf(stderr, "Invalid --baud value: %lu (must be 1..1843200)\n", parsed);
+                return 1;
+            }
+            baud = static_cast<uint32_t>(parsed);
         } else if (std::strcmp(argv[i], "--vcd") == 0 && i + 1 < argc) {
             vcd_path = argv[++i];
         } else if (std::strcmp(argv[i], "--wait") == 0) {
@@ -161,8 +182,11 @@ int sc_main(int argc, char *argv[])
         struct stat st;
         printf("[SystemC-RTL] Waiting for QEMU Remote Port socket: %s ...\n", sock_file);
         fflush(stdout);
-        while (stat(sock_file, &st) != 0 || !S_ISSOCK(st.st_mode)) {
+        while (!g_stop_requested && (stat(sock_file, &st) != 0 || !S_ISSOCK(st.st_mode))) {
             usleep(50000);
+        }
+        if (g_stop_requested) {
+            return 0;
         }
     }
 
