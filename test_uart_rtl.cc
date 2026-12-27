@@ -18,6 +18,7 @@
 //  13. Dynamic baud rate switch (slow -> fast) baud_cnt reload
 //  14. TX start-bit width accuracy at divisor > 1 (9600 baud)
 //  15. FCR[2] TX FIFO clear boundary race at TX_STOP -> TX_START/TX_IDLE
+//  16. AXI4-Lite WSTRB, word-aligned/multi-byte lanes, & BAR offset bounds
 
 #define SC_INCLUDE_DYNAMIC_PROCESSES
 
@@ -869,6 +870,85 @@ private:
 
             CHECK(leak_offset == -1,
                   "FCR[2] TX FIFO clear at TX boundary must NOT leak a flushed byte onto txd");
+
+            reset_uart_defaults();
+            end_test(tname);
+        }
+
+        // =====================================================================
+        // TEST 16: AXI4-Lite WSTRB, word-aligned/multi-byte lanes, & offset bounds
+        // =====================================================================
+        {
+            const char *tname = "TEST 16 AXI4-Lite WSTRB, multi-byte lanes, & offset bounds";
+            begin_test(tname);
+            reset_uart_defaults();
+
+            // 16A: Zero-strobe write (TLM_BYTE_DISABLED -> s_axi_wstrb == 4'b0000)
+            reg_write(UART_SCR, 0xA5);
+            uint8_t wdata_zero_strb = 0x5A;
+            uint8_t be_disabled = TLM_BYTE_DISABLED;
+            auto resp_zs = bus_access(tlm::TLM_WRITE_COMMAND, UART_SCR,
+                                      &wdata_zero_strb, 1, &be_disabled, 1);
+            CHECK(resp_zs == tlm::TLM_OK_RESPONSE, "16A: zero-strobe write returns OK");
+            CHECK_EQ8(reg_read(UART_SCR), 0xA5,
+                      "16A: write with WSTRB=0000 must NOT overwrite SCR");
+
+            // 16B: 16-bit write to {DLL, DLM} (addr=0, len=2, DLAB=1 -> WSTRB=4'b0011)
+            reg_write(UART_LCR, 0x83);
+            reg_write(UART_DLL, 0x01);
+            reg_write(UART_DLM, 0x00);
+            uint8_t wr16[2] = {0x34, 0x12};
+            auto resp_w16 = bus_access(tlm::TLM_WRITE_COMMAND, 0, wr16, 2);
+            CHECK(resp_w16 == tlm::TLM_OK_RESPONSE, "16B: 16-bit write returns OK");
+            CHECK_EQ8(reg_read(UART_DLL), 0x34, "16B: 16-bit write low byte DLL");
+            CHECK_EQ8(reg_read(UART_DLM), 0x12, "16B: 16-bit write high byte DLM");
+            reg_write(UART_DLL, 0x01);
+            reg_write(UART_DLM, 0x00);
+            reg_write(UART_LCR, 0x03);
+
+            // 16C: Word-aligned write (awaddr=4, WSTRB=4'b1000) writes ONLY SCR, not MCR
+            reg_write(UART_MCR, 0x0B);
+            reg_write(UART_SCR, 0xA5);
+            uint8_t wr_aligned[4] = {0x1F, 0x00, 0x00, 0x5A};
+            uint8_t be_lane3[4] = {
+                TLM_BYTE_DISABLED, TLM_BYTE_DISABLED, TLM_BYTE_DISABLED, TLM_BYTE_ENABLED
+            };
+            auto resp_wa = bus_access(tlm::TLM_WRITE_COMMAND, 4, wr_aligned, 4, be_lane3, 4);
+            CHECK(resp_wa == tlm::TLM_OK_RESPONSE, "16C: word-aligned narrow write returns OK");
+            CHECK_EQ8(reg_read(UART_MCR), 0x0B, "16C: disabled lane 0 (MCR) must remain unchanged");
+            CHECK_EQ8(reg_read(UART_SCR), 0x5A, "16C: enabled lane 3 (SCR) updated to 0x5A");
+
+            // 16D: 32-bit read of offsets 4..7 ({MCR, LSR, MSR, SCR})
+            reg_write(UART_MCR, 0x0B);
+            reg_write(UART_SCR, 0xA5);
+            uint8_t rd32[4] = {0, 0, 0, 0};
+            auto resp_r32 = bus_access(tlm::TLM_READ_COMMAND, 4, rd32, 4);
+            CHECK(resp_r32 == tlm::TLM_OK_RESPONSE, "16D: 32-bit read returns OK");
+            CHECK_EQ8(rd32[0], 0x0B, "16D: 32-bit read lane 0 (MCR)");
+            CHECK_EQ8(rd32[3], 0xA5, "16D: 32-bit read lane 3 (SCR)");
+
+            // 16E: Out-of-range offset 15 (RTL awaddr[3]/araddr[3]=1) must NOT alias SCR
+            reg_write(UART_SCR, 0xA5);
+            uint8_t alias15 = 0x3C;
+            auto resp_w15 = bus_access(tlm::TLM_WRITE_COMMAND, 15, &alias15, 1);
+            CHECK(resp_w15 == tlm::TLM_OK_RESPONSE, "16E: offset 15 write returns OK (WI)");
+            CHECK_EQ8(reg_read(UART_SCR), 0xA5,
+                      "16E: write to offset 15 must NOT alias and clobber SCR (offset 7)");
+            uint8_t rd15 = 0xFF;
+            auto resp_r15 = bus_access(tlm::TLM_READ_COMMAND, 15, &rd15, 1);
+            CHECK(resp_r15 == tlm::TLM_OK_RESPONSE, "16E: offset 15 read returns OK (RAZ)");
+            CHECK_EQ8(rd15, 0x00, "16E: read from offset 15 returns 0x00");
+
+            // 16F: Out-of-range offset 23 (16 + SCR) must NOT wrap via 4-bit bridge address
+            uint8_t alias23 = 0xC3;
+            auto resp_w23 = bus_access(tlm::TLM_WRITE_COMMAND, 23, &alias23, 1);
+            CHECK(resp_w23 == tlm::TLM_OK_RESPONSE, "16F: offset 23 write returns OK (WI)");
+            CHECK_EQ8(reg_read(UART_SCR), 0xA5,
+                      "16F: write to offset 23 must NOT wrap and clobber SCR (offset 7)");
+            uint8_t rd23 = 0xFF;
+            auto resp_r23 = bus_access(tlm::TLM_READ_COMMAND, 23, &rd23, 1);
+            CHECK(resp_r23 == tlm::TLM_OK_RESPONSE, "16F: offset 23 read returns OK (RAZ)");
+            CHECK_EQ8(rd23, 0x00, "16F: read from offset 23 returns 0x00");
 
             reset_uart_defaults();
             end_test(tname);
