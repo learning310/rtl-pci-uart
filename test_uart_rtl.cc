@@ -13,6 +13,7 @@
 //   8. RX FIFO 16-byte full capacity, 17th-byte Overrun (OE), & 16450 mode
 //   9. Non-8N1 frame formats (5/6/7-bit, Odd/Even/Mark/Space parity, 1.5/2 stop)
 //  10. Interrupt priority arbitration (RDA > THRE > MSI)
+//  11. Post-reset clean MSR[3:0] deltas, no spurious MSI IRQ, real MSI & pins
 
 #define SC_INCLUDE_DYNAMIC_PROCESSES
 
@@ -226,6 +227,63 @@ private:
         wait(5, SC_US);
         rst.write(false);
         wait(5, SC_US);
+
+        // =====================================================================
+        // TEST 11: Post-reset clean MSR[3:0] deltas & MSI IRQ (run before any MSR read)
+        // =====================================================================
+        {
+            const char *tname = "TEST 11 Post-reset clean MSR deltas & MSI IRQ";
+            begin_test(tname);
+
+            // External CTS_n=0, DSR_n=0, RI_n=1, DCD_n=1 are static from t=0.
+            // No modem line changed after reset, so enabling MSI must NOT fire
+            // a spurious IRQ and MSR[3:0] delta bits must all be 0.
+            CHECK(!irq_sig.read(), "irq must be low right after reset");
+            reg_write(UART_IER, 0x08); // Enable Modem Status Interrupt (MSI)
+            CHECK(!irq_sig.read(), "enabling MSI right after reset must NOT fire spurious IRQ");
+
+            uint8_t msr_after_rst = reg_read(UART_MSR);
+            CHECK_EQ8(msr_after_rst & 0xF0, 0x30, "MSR[7:4] after reset (CTS=1,DSR=1,RI=0,DCD=0)");
+            CHECK_EQ8(msr_after_rst & 0x0F, 0x00, "MSR[3:0] deltas after reset must be 0");
+            CHECK(!irq_sig.read(), "irq cleared after MSR read");
+
+            // Real external modem pin transitions + TERI trailing-edge semantics
+            dut.sig_cts_n.write(true); // CTS 1 -> 0
+            wait(3, SC_US);
+            CHECK(irq_sig.read(), "CTS change must assert MSI IRQ");
+            CHECK_EQ8(reg_read(UART_IIR) & 0x0F, 0x00, "IIR must report MSI (0x00)");
+            uint8_t msr_cts = reg_read(UART_MSR);
+            CHECK_EQ8(msr_cts & 0x11, 0x01, "CTS=0 and DCTS=1");
+            CHECK(!irq_sig.read(), "reading MSR must clear MSI IRQ");
+
+            // RI rising edge (ri_n 1 -> 0, MSR.RI 0 -> 1) must NOT set TERI
+            dut.sig_ri_n.write(false);
+            wait(3, SC_US);
+            CHECK(!irq_sig.read(), "RI rising edge must NOT trigger TERI MSI IRQ");
+            CHECK_EQ8(reg_read(UART_MSR) & 0x44, 0x40, "RI=1 and TERI=0 on rising edge");
+
+            // RI trailing edge (ri_n 0 -> 1, MSR.RI 1 -> 0) MUST set TERI
+            dut.sig_ri_n.write(true);
+            wait(3, SC_US);
+            CHECK(irq_sig.read(), "RI trailing edge must trigger TERI MSI IRQ");
+            CHECK_EQ8(reg_read(UART_MSR) & 0x44, 0x04, "RI=0 and TERI=1 on trailing edge");
+            CHECK(!irq_sig.read(), "reading MSR clears TERI IRQ");
+
+            // Restore CTS_n default & check DTR/RTS external pin polarity + LOOP isolation
+            dut.sig_cts_n.write(false);
+            wait(3, SC_US);
+            (void)reg_read(UART_MSR);
+            reg_write(UART_IER, 0x00);
+
+            reg_write(UART_MCR, 0x03);
+            CHECK(!dut.sig_dtr_n.read() && !dut.sig_rts_n.read(), "DTR_n & RTS_n active-low when MCR[1:0]=11");
+            reg_write(UART_MCR, 0x13);
+            CHECK(dut.sig_dtr_n.read() && dut.sig_rts_n.read(), "DTR_n & RTS_n forced high in LOOP mode");
+            reg_write(UART_MCR, 0x00);
+            (void)reg_read(UART_MSR);
+
+            end_test(tname);
+        }
 
         // =====================================================================
         // TEST 1: Scratchpad register check (Linux 8250 autoconfig)
