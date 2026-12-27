@@ -272,7 +272,8 @@ module uart16550_axilite (
                                    (lcr[1:0] == 2'b00) ? 5'd23 : 5'd31;
 
     always @(*) begin
-        tx_pop = (tx_state == TX_IDLE) && (tx_count > 5'd0);
+        tx_pop = ((tx_state == TX_IDLE) && baud_tick && (tx_count > 5'd0)) ||
+                 ((tx_state == TX_STOP) && baud_tick && (tx_tick_cnt >= stop_ticks_minus1) && (tx_count > 5'd0));
     end
 
     always @(posedge s_axi_aclk) begin
@@ -287,12 +288,12 @@ module uart16550_axilite (
             case (tx_state)
                 TX_IDLE: begin
                     tx_out_reg <= 1'b1;
-                    if (tx_count > 5'd0) begin
+                    if (baud_tick && (tx_count > 5'd0)) begin
                         tx_shift      <= tx_fifo[tx_rptr];
                         tx_parity_acc <= 1'b0;
                         tx_bit_idx    <= 3'd0;
                         tx_tick_cnt   <= 5'd0;
-                        tx_out_reg    <= 1'b0; // Start bit
+                        tx_out_reg    <= 1'b0; // Start bit (baud_tick aligned)
                         tx_state      <= TX_START;
                     end
                 end
@@ -317,7 +318,7 @@ module uart16550_axilite (
                     if (baud_tick) begin
                         if (tx_tick_cnt == 5'd15) begin
                             tx_tick_cnt <= 5'd0;
-                            if (tx_bit_idx == data_bits_minus1) begin
+                            if (tx_bit_idx >= data_bits_minus1) begin
                                 if (parity_en) begin
                                     tx_out_reg <= tx_parity_bit;
                                     tx_state   <= TX_PARITY;
@@ -352,9 +353,17 @@ module uart16550_axilite (
                 TX_STOP: begin
                     tx_out_reg <= 1'b1;
                     if (baud_tick) begin
-                        if (tx_tick_cnt == stop_ticks_minus1) begin
+                        if (tx_tick_cnt >= stop_ticks_minus1) begin
                             tx_tick_cnt <= 5'd0;
-                            tx_state    <= TX_IDLE;
+                            if (tx_count > 5'd0) begin
+                                tx_shift      <= tx_fifo[tx_rptr];
+                                tx_parity_acc <= 1'b0;
+                                tx_bit_idx    <= 3'd0;
+                                tx_out_reg    <= 1'b0; // Back-to-back start bit
+                                tx_state      <= TX_START;
+                            end else begin
+                                tx_state <= TX_IDLE;
+                            end
                         end else begin
                             tx_tick_cnt <= tx_tick_cnt + 5'd1;
                         end
@@ -459,7 +468,7 @@ module uart16550_axilite (
                             if (rxd_eff) begin
                                 rx_all_zero <= 1'b0;
                             end
-                            if (rx_bit_idx == data_bits_minus1) begin
+                            if (rx_bit_idx >= data_bits_minus1) begin
                                 rx_state <= parity_en ? RX_PARITY : RX_STOP;
                             end else begin
                                 rx_bit_idx <= rx_bit_idx + 3'd1;
