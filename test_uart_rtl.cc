@@ -16,6 +16,7 @@
 //  11. Post-reset clean MSR[3:0] deltas, no spurious MSI IRQ, real MSI & pins
 //  12. LSR PE/FE/BI, RXFE, and RLS IRQ clearing on LSR read & no sticky leak
 //  13. Dynamic baud rate switch (slow -> fast) baud_cnt reload
+//  14. TX start-bit width accuracy at divisor > 1 (9600 baud)
 
 #define SC_INCLUDE_DYNAMIC_PROCESSES
 
@@ -742,6 +743,54 @@ private:
             bool phy_decoded_z = (dut.phy.rx_history.size() > hist_before) &&
                                  (dut.phy.rx_history.back() == 'Z');
             CHECK(phy_decoded_z, "115200 PHY must cleanly decode first byte 'Z' after baud switch");
+
+            reset_uart_defaults();
+            end_test(tname);
+        }
+
+        // =====================================================================
+        // TEST 14: TX start-bit width accuracy at divisor > 1 (9600 baud, div=12)
+        // =====================================================================
+        {
+            const char *tname = "TEST 14 TX start-bit width at 9600 baud (div=12)";
+            begin_test(tname);
+            reset_uart_defaults();
+
+            // 9600 baud: divisor = 12 -> 1 bit = 16 * 12 = 192 clocks
+            reg_write(UART_LCR, 0x83);
+            reg_write(UART_DLL, 12);
+            reg_write(UART_DLM, 0);
+            reg_write(UART_LCR, 0x03);
+            wait(20, SC_US);
+
+            int min_start_clks = 999999;
+            int max_start_clks = 0;
+
+            for (int phase = 0; phase < 12; phase++) {
+                for (int k = 0; k < phase; k++) {
+                    wait(dut.clk.posedge_event());
+                }
+                // Send 0xFF: txd is LOW exclusively during the Start bit
+                reg_write(UART_TX, 0xFF);
+                if (dut.sig_txd.read()) {
+                    wait(dut.sig_txd.negedge_event());
+                }
+                sc_time t_fall = sc_time_stamp();
+                wait(dut.sig_txd.posedge_event());
+                sc_time t_rise = sc_time_stamp();
+
+                int start_clks = static_cast<int>(
+                    ((t_rise - t_fall) / sc_time(UART_CLK_PERIOD_PS, SC_PS)) + 0.5);
+                if (start_clks < min_start_clks) min_start_clks = start_clks;
+                if (start_clks > max_start_clks) max_start_clks = start_clks;
+
+                CHECK(wait_temt(sc_time(3, SC_MS)), "9600-baud frame completed");
+            }
+
+            printf("    9600-baud start-bit width across 12 phases: min=%d max=%d clocks (nominal=192)\n",
+                   min_start_clks, max_start_clks);
+            CHECK(min_start_clks >= 191 && max_start_clks <= 193,
+                  "Start-bit width at div=12 must be 192 +- 1 clocks across all baud_cnt phases");
 
             reset_uart_defaults();
             end_test(tname);
