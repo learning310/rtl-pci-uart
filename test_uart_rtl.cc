@@ -14,6 +14,7 @@
 //   9. Non-8N1 frame formats (5/6/7-bit, Odd/Even/Mark/Space parity, 1.5/2 stop)
 //  10. Interrupt priority arbitration (RDA > THRE > MSI)
 //  11. Post-reset clean MSR[3:0] deltas, no spurious MSI IRQ, real MSI & pins
+//  12. LSR PE/FE/BI, RXFE, and RLS IRQ clearing on LSR read & no sticky leak
 
 #define SC_INCLUDE_DYNAMIC_PROCESSES
 
@@ -218,6 +219,15 @@ private:
             wait(20, SC_US);
         }
         return (reg_read(UART_LSR) & 0x40) != 0;
+    }
+
+    static uint8_t even_parity_7b(uint8_t data7)
+    {
+        uint8_t p = 0;
+        for (int i = 0; i < 7; i++) {
+            p ^= (data7 >> i) & 1U;
+        }
+        return p;
     }
 
     void run_tests()
@@ -590,6 +600,104 @@ private:
 
             dut.sig_cts_n.write(false);
             wait(2, SC_US);
+            reset_uart_defaults();
+            end_test(tname);
+        }
+
+        // =====================================================================
+        // TEST 12: LSR PE/FE/BI, RXFE, and RLS IRQ clearing on LSR read
+        // =====================================================================
+        {
+            const char *tname = "TEST 12 LSR PE/FE/BI, RXFE, & RLS IRQ clear on LSR read";
+            begin_test(tname);
+            reset_uart_defaults();
+
+            // Part A: Parity Error (PE) using 7E1 on RTL + 8N1 PHY byte injection
+            reg_write(UART_LCR, 0x1A); // 7-bit, Even parity, 1 stop
+            reg_write(UART_FCR, 0x07); // FIFO enabled & cleared
+            reg_write(UART_IER, 0x04); // ONLY RLSI enabled
+
+            uint8_t data7 = 0x55;
+            uint8_t bad_pe_wire = data7 | static_cast<uint8_t>((even_parity_7b(data7) ^ 1U) << 7);
+            dut.phy.queue_rx_byte(bad_pe_wire);
+            wait(300, SC_US);
+
+            CHECK(irq_sig.read(), "Part A (PE): RLS IRQ must assert on parity error");
+            CHECK_EQ8(reg_read(UART_IIR) & 0x0F, 0x06, "Part A (PE): IIR must report RLS (0x06)");
+
+            uint8_t lsr1 = reg_read(UART_LSR);
+            CHECK((lsr1 & 0x01) != 0, "Part A (PE): 1st LSR read has DR=1");
+            CHECK((lsr1 & 0x04) != 0, "Part A (PE): 1st LSR read has PE=1");
+            CHECK((lsr1 & 0x80) != 0, "Part A (PE): 1st LSR read has RXFE=1");
+
+            // Reading LSR MUST clear PE, RXFE (no subsequent error), and RLS IRQ before RBR!
+            CHECK(!irq_sig.read(), "Part A (PE): RLS IRQ must clear immediately on LSR read (before RBR)");
+            CHECK_EQ8(reg_read(UART_IIR) & 0x0F, 0x01, "Part A (PE): IIR reports no IRQ after LSR read");
+            uint8_t lsr2 = reg_read(UART_LSR);
+            CHECK_EQ8(lsr2 & 0x04, 0x00, "Part A (PE): 2nd LSR read (before RBR) must have PE=0");
+            CHECK_EQ8(lsr2 & 0x80, 0x00, "Part A (PE): 2nd LSR read clears RXFE when no subsequent error");
+            CHECK_EQ8(lsr2 & 0x01, 0x01, "Part A (PE): DR still 1 until RBR is read");
+            CHECK_EQ8(reg_read(UART_RX), data7, "Part A (PE): RBR returns masked 7-bit data");
+
+            // Part B1: Popping erroneous byte 0 without reading LSR must NOT leak PE onto valid byte 1
+            uint8_t good_data7 = 0x2A;
+            uint8_t good_pe_wire = good_data7 | static_cast<uint8_t>(even_parity_7b(good_data7) << 7);
+            dut.phy.queue_rx_byte(bad_pe_wire);
+            dut.phy.queue_rx_byte(good_pe_wire);
+            wait(500, SC_US);
+
+            CHECK_EQ8(reg_read(UART_RX), data7, "Part B1: popped bad byte 0 without reading LSR");
+            uint8_t lsr_good = reg_read(UART_LSR);
+            CHECK_EQ8(lsr_good & 0x01, 0x01, "Part B1: DR=1 for valid byte 1");
+            CHECK_EQ8(lsr_good & 0x04, 0x00, "Part B1: valid byte 1 must NOT inherit stale PE=1");
+            CHECK_EQ8(lsr_good & 0x80, 0x00, "Part B1: RXFE=0 when only valid byte remains");
+            CHECK_EQ8(reg_read(UART_RX), good_data7, "Part B1: popped valid byte 1");
+
+            // Part B2: Two consecutive erroneous bytes -> RXFE stays 1 after 1st LSR read, clears on 2nd
+            dut.phy.queue_rx_byte(bad_pe_wire);
+            dut.phy.queue_rx_byte(bad_pe_wire);
+            wait(500, SC_US);
+
+            uint8_t lsr_m1 = reg_read(UART_LSR);
+            CHECK((lsr_m1 & 0x84) == 0x84, "Part B2: 1st LSR read shows PE=1 & RXFE=1");
+            CHECK(!irq_sig.read(), "Part B2: RLS IRQ clears after reading LSR for byte 0");
+            uint8_t lsr_m2 = reg_read(UART_LSR);
+            CHECK_EQ8(lsr_m2 & 0x04, 0x00, "Part B2: byte 0 PE cleared");
+            CHECK_EQ8(lsr_m2 & 0x80, 0x80, "Part B2: RXFE stays 1 while byte 1 still has error");
+            CHECK_EQ8(reg_read(UART_RX), data7, "Part B2: pop byte 0 -> byte 1 becomes head");
+            CHECK(irq_sig.read(), "Part B2: byte 1 reaching head re-asserts RLS IRQ");
+            CHECK((reg_read(UART_LSR) & 0x84) == 0x84, "Part B2: LSR shows PE=1 & RXFE=1 for byte 1");
+            CHECK(!irq_sig.read(), "Part B2: RLS IRQ cleared after LSR read for byte 1");
+            CHECK_EQ8(reg_read(UART_LSR) & 0x84, 0x00, "Part B2: PE=0 & RXFE=0 once last error cleared");
+            CHECK_EQ8(reg_read(UART_RX), data7, "Part B2: pop byte 1");
+
+            // Part C: Framing Error (FE) via 7N1 + 8N1 PHY byte with bit7=0
+            reg_write(UART_LCR, 0x02); // 7-bit, No parity, 1 stop
+            reg_write(UART_FCR, 0x07);
+            dut.phy.queue_rx_byte(0x55);
+            wait(300, SC_US);
+
+            CHECK(irq_sig.read(), "Part C (FE): RLS IRQ must assert on framing error");
+            CHECK((reg_read(UART_LSR) & 0x08) != 0, "Part C (FE): 1st LSR read has FE=1");
+            CHECK(!irq_sig.read(), "Part C (FE): RLS IRQ must clear on LSR read (before RBR)");
+            CHECK_EQ8(reg_read(UART_LSR) & 0x08, 0x00, "Part C (FE): 2nd LSR read must have FE=0");
+            CHECK_EQ8(reg_read(UART_RX), 0x55, "Part C (FE): RBR returns 0x55");
+
+            // Part D: Break Interrupt (BI) via LOOP + LCR[6] Set Break
+            reg_write(UART_LCR, 0x03); // 8N1
+            reg_write(UART_FCR, 0x07);
+            reg_write(UART_MCR, 0x10); // LOOP=1
+            reg_write(UART_LCR, 0x43); // Set Break = 1
+            wait(180, SC_US);
+            reg_write(UART_LCR, 0x03); // Clear Break
+            wait(50, SC_US);
+
+            CHECK(irq_sig.read(), "Part D (BI): RLS IRQ must assert on Break");
+            CHECK((reg_read(UART_LSR) & 0x10) != 0, "Part D (BI): 1st LSR read has BI=1");
+            CHECK(!irq_sig.read(), "Part D (BI): RLS IRQ must clear on LSR read (before RBR)");
+            CHECK_EQ8(reg_read(UART_LSR) & 0x10, 0x00, "Part D (BI): 2nd LSR read must have BI=0");
+            CHECK_EQ8(reg_read(UART_RX), 0x00, "Part D (BI): Break pushes 0x00 into RBR");
+
             reset_uart_defaults();
             end_test(tname);
         }
