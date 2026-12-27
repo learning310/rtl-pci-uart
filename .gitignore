@@ -1,0 +1,5 @@
+obj/
+obj_dir/
+test_uart_rtl
+sc_pci_uart_peer
+*.vcd
