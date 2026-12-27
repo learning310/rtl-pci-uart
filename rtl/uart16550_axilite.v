@@ -193,6 +193,8 @@ module uart16550_axilite (
     // =========================================================================
     // 3. 16x Baud Rate Generator
     // =========================================================================
+    wire        dll_wr      = reg_wr_en && (reg_wr_addr == 3'd0) && dlab;
+    wire        dlm_wr      = reg_wr_en && (reg_wr_addr == 3'd1) && dlab;
     wire [15:0] divisor_eff = ({dlm, dll} == 16'd0) ? 16'd1 : {dlm, dll};
     reg  [15:0] baud_cnt;
     reg         baud_tick;
@@ -201,7 +203,10 @@ module uart16550_axilite (
         if (!s_axi_aresetn) begin
             baud_cnt  <= 16'd0;
             baud_tick <= 1'b0;
-        end else if (baud_cnt == 16'd0) begin
+        end else if (dll_wr || dlm_wr) begin
+            baud_cnt  <= 16'd0;
+            baud_tick <= 1'b0;
+        end else if ((baud_cnt == 16'd0) || (baud_cnt >= divisor_eff)) begin
             baud_cnt  <= divisor_eff - 16'd1;
             baud_tick <= 1'b1;
         end else begin
