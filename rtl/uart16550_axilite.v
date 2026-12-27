@@ -520,9 +520,6 @@ module uart16550_axilite (
     // 7. Line Status (LSR), Modem Status (MSR), and Interrupt Controller (IIR)
     // =========================================================================
     reg       lsr_oe;
-    reg       lsr_pe;
-    reg       lsr_fe;
-    reg       lsr_bi;
 
     // 2-FF synchronizers for asynchronous external modem inputs
     reg cts_n_meta, cts_n_sync;
@@ -566,18 +563,19 @@ module uart16550_axilite (
     wire lsr_temt = (tx_count == 5'd0) && !tx_busy;
     wire lsr_rxfe = fcr_fifo_en && (rx_err_count > 5'd0);
 
-    // Expose head-of-FIFO PE/FE/BI combined with sticky flags
-    wire head_pe = (rx_count > 5'd0) && rx_head[8];
-    wire head_fe = (rx_count > 5'd0) && rx_head[9];
-    wire head_bi = (rx_count > 5'd0) && rx_head[10];
+    // Expose head-of-FIFO PE/FE/BI (cleared in-place on LSR read per 16550A)
+    wire head_pe      = (rx_count > 5'd0) && rx_head[8];
+    wire head_fe      = (rx_count > 5'd0) && rx_head[9];
+    wire head_bi      = (rx_count > 5'd0) && rx_head[10];
+    wire head_has_err = head_pe || head_fe || head_bi;
 
     wire [7:0] lsr_val = {
         lsr_rxfe,
         lsr_temt,
         lsr_thre,
-        (lsr_bi | head_bi),
-        (lsr_fe | head_fe),
-        (lsr_pe | head_pe),
+        head_bi,
+        head_fe,
+        head_pe,
         lsr_oe,
         lsr_dr
     };
@@ -613,7 +611,7 @@ module uart16550_axilite (
     reg       cti_ip;
     reg       thre_ip;
 
-    wire rls_pending  = ier[2] && (lsr_oe || lsr_pe || lsr_fe || lsr_bi || head_pe || head_fe || head_bi);
+    wire rls_pending  = ier[2] && (lsr_oe || head_has_err);
     wire rda_pending  = ier[0] && (rx_count >= rx_trig_level);
     wire cti_pending  = ier[0] && fcr_fifo_en && cti_ip && (rx_count > 5'd0);
     wire thre_pending = ier[1] && thre_ip;
@@ -665,9 +663,10 @@ module uart16550_axilite (
     wire msr_read = reg_rd_en && (reg_rd_addr == 3'd6);
     wire iir_read = reg_rd_en && (reg_rd_addr == 3'd2);
 
-    wire [4:0] fifo_max = fcr_fifo_en ? 5'd16 : 5'd1;
-    wire       rx_push_has_err = |rx_push_entry[10:8];
-    wire       rx_pop_has_err  = |rx_head[10:8];
+    wire [4:0] fifo_max         = fcr_fifo_en ? 5'd16 : 5'd1;
+    wire       rx_push_has_err  = |rx_push_entry[10:8];
+    wire       rx_pop_has_err   = |rx_head[10:8];
+    wire       lsr_clr_head_err = lsr_read && head_has_err;
 
     always @(posedge s_axi_aclk) begin
         if (!s_axi_aresetn) begin
@@ -690,9 +689,6 @@ module uart16550_axilite (
             rx_err_count <= 5'd0;
 
             lsr_oe       <= 1'b0;
-            lsr_pe       <= 1'b0;
-            lsr_fe       <= 1'b0;
-            lsr_bi       <= 1'b0;
 
             msr_cts_prev <= ~cts_n;
             msr_dsr_prev <= ~dsr_n;
@@ -795,9 +791,6 @@ module uart16550_axilite (
             // -----------------------------------------------------------------
             if (lsr_read) begin
                 lsr_oe <= 1'b0;
-                lsr_pe <= 1'b0;
-                lsr_fe <= 1'b0;
-                lsr_bi <= 1'b0;
             end
 
             if (rx_fifo_clr) begin
@@ -806,26 +799,25 @@ module uart16550_axilite (
                 rx_count     <= 5'd0;
                 rx_err_count <= 5'd0;
                 lsr_oe       <= 1'b0;
-                lsr_pe       <= 1'b0;
-                lsr_fe       <= 1'b0;
-                lsr_bi       <= 1'b0;
             end else begin
+                if (lsr_clr_head_err) begin
+                    rx_fifo[rx_rptr][10:8] <= 3'b000;
+                end
+
                 case ({rx_push, rx_pop})
                     2'b10: begin
                         if (rx_count < fifo_max) begin
                             rx_fifo[rx_wptr] <= rx_push_entry;
                             rx_wptr          <= rx_wptr + 4'd1;
                             rx_count         <= rx_count + 5'd1;
-                            if (rx_push_has_err) begin
-                                rx_err_count <= rx_err_count + 5'd1;
-                            end
-                            if (rx_count == 5'd0) begin
-                                lsr_pe <= rx_push_entry[8];
-                                lsr_fe <= rx_push_entry[9];
-                                lsr_bi <= rx_push_entry[10];
-                            end
+                            rx_err_count     <= rx_err_count
+                                                + (rx_push_has_err  ? 5'd1 : 5'd0)
+                                                - (lsr_clr_head_err ? 5'd1 : 5'd0);
                         end else begin
                             lsr_oe <= 1'b1;
+                            if (lsr_clr_head_err && (rx_err_count > 5'd0)) begin
+                                rx_err_count <= rx_err_count - 5'd1;
+                            end
                         end
                     end
                     2'b01: begin
@@ -843,7 +835,11 @@ module uart16550_axilite (
                                             + (rx_push_has_err ? 5'd1 : 5'd0)
                                             - (rx_pop_has_err  ? 5'd1 : 5'd0);
                     end
-                    default: ;
+                    default: begin
+                        if (lsr_clr_head_err && (rx_err_count > 5'd0)) begin
+                            rx_err_count <= rx_err_count - 5'd1;
+                        end
+                    end
                 endcase
             end
 
