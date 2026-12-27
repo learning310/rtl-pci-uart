@@ -233,8 +233,12 @@ module uart16550_axilite (
     wire [10:0] rx_head = rx_fifo[rx_rptr];
     wire [7:0]  rbr_val = (rx_count > 5'd0) ? rx_head[7:0] : 8'h00;
 
-    wire tx_push = reg_wr_en && (reg_wr_addr == 3'd0) && !dlab;
-    wire rx_pop  = reg_rd_en && (reg_rd_addr == 3'd0) && !dlab && (rx_count > 5'd0);
+    wire tx_push     = reg_wr_en && (reg_wr_addr == 3'd0) && !dlab;
+    wire rx_pop      = reg_rd_en && (reg_rd_addr == 3'd0) && !dlab && (rx_count > 5'd0);
+    wire fcr_write   = reg_wr_en && (reg_wr_addr == 3'd2);
+    wire fcr_toggle  = fcr_write && (reg_wr_data[0] != fcr_fifo_en);
+    wire rx_fifo_clr = fcr_toggle || (fcr_write && reg_wr_data[0] && reg_wr_data[1]);
+    wire tx_fifo_clr = fcr_toggle || (fcr_write && reg_wr_data[0] && reg_wr_data[2]);
 
     // =========================================================================
     // 5. Serial Transmitter (TX Shift Register)
@@ -272,8 +276,9 @@ module uart16550_axilite (
                                    (lcr[1:0] == 2'b00) ? 5'd23 : 5'd31;
 
     always @(*) begin
-        tx_pop = ((tx_state == TX_IDLE) && baud_tick && (tx_count > 5'd0)) ||
-                 ((tx_state == TX_STOP) && baud_tick && (tx_tick_cnt >= stop_ticks_minus1) && (tx_count > 5'd0));
+        tx_pop = !tx_fifo_clr && baud_tick && (tx_count > 5'd0) &&
+                 ((tx_state == TX_IDLE) ||
+                  ((tx_state == TX_STOP) && (tx_tick_cnt >= stop_ticks_minus1)));
     end
 
     always @(posedge s_axi_aclk) begin
@@ -288,7 +293,7 @@ module uart16550_axilite (
             case (tx_state)
                 TX_IDLE: begin
                     tx_out_reg <= 1'b1;
-                    if (baud_tick && (tx_count > 5'd0)) begin
+                    if (!tx_fifo_clr && baud_tick && (tx_count > 5'd0)) begin
                         tx_shift      <= tx_fifo[tx_rptr];
                         tx_parity_acc <= 1'b0;
                         tx_bit_idx    <= 3'd0;
@@ -355,7 +360,7 @@ module uart16550_axilite (
                     if (baud_tick) begin
                         if (tx_tick_cnt >= stop_ticks_minus1) begin
                             tx_tick_cnt <= 5'd0;
-                            if (tx_count > 5'd0) begin
+                            if (!tx_fifo_clr && (tx_count > 5'd0)) begin
                                 tx_shift      <= tx_fifo[tx_rptr];
                                 tx_parity_acc <= 1'b0;
                                 tx_bit_idx    <= 3'd0;
@@ -668,11 +673,6 @@ module uart16550_axilite (
     // =========================================================================
     // 8. Register Writes, FIFO State Updates, and Status Clear Logic
     // =========================================================================
-    wire fcr_write   = reg_wr_en && (reg_wr_addr == 3'd2);
-    wire fcr_toggle  = fcr_write && (reg_wr_data[0] != fcr_fifo_en);
-    wire rx_fifo_clr = fcr_toggle || (fcr_write && reg_wr_data[0] && reg_wr_data[1]);
-    wire tx_fifo_clr = fcr_toggle || (fcr_write && reg_wr_data[0] && reg_wr_data[2]);
-
     wire lsr_read = reg_rd_en && (reg_rd_addr == 3'd5);
     wire msr_read = reg_rd_en && (reg_rd_addr == 3'd6);
     wire iir_read = reg_rd_en && (reg_rd_addr == 3'd2);
