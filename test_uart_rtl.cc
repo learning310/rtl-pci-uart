@@ -15,6 +15,7 @@
 //  10. Interrupt priority arbitration (RDA > THRE > MSI)
 //  11. Post-reset clean MSR[3:0] deltas, no spurious MSI IRQ, real MSI & pins
 //  12. LSR PE/FE/BI, RXFE, and RLS IRQ clearing on LSR read & no sticky leak
+//  13. Dynamic baud rate switch (slow -> fast) baud_cnt reload
 
 #define SC_INCLUDE_DYNAMIC_PROCESSES
 
@@ -697,6 +698,50 @@ private:
             CHECK(!irq_sig.read(), "Part D (BI): RLS IRQ must clear on LSR read (before RBR)");
             CHECK_EQ8(reg_read(UART_LSR) & 0x10, 0x00, "Part D (BI): 2nd LSR read must have BI=0");
             CHECK_EQ8(reg_read(UART_RX), 0x00, "Part D (BI): Break pushes 0x00 into RBR");
+
+            reset_uart_defaults();
+            end_test(tname);
+        }
+
+        // =====================================================================
+        // TEST 13: Dynamic baud switch slow(300)->fast(115200) baud_cnt reload
+        // =====================================================================
+        {
+            const char *tname = "TEST 13 Dynamic baud switch slow(300)->fast(115200)";
+            begin_test(tname);
+            reset_uart_defaults();
+
+            // Program 300 baud (divisor = 384 = 0x0180) and let baud_cnt load
+            reg_write(UART_LCR, 0x83);
+            reg_write(UART_DLL, 0x80);
+            reg_write(UART_DLM, 0x01);
+            reg_write(UART_LCR, 0x03);
+            wait(3, SC_US);
+
+            // Switch immediately to 115200 baud (divisor = 1) and transmit 'Z'
+            reg_write(UART_LCR, 0x83);
+            reg_write(UART_DLL, 0x01);
+            reg_write(UART_DLM, 0x00);
+            reg_write(UART_LCR, 0x03);
+
+            size_t hist_before = dut.phy.rx_history.size();
+            sc_time t_start = sc_time_stamp();
+            reg_write(UART_TX, 'Z');
+
+            bool done = wait_temt(sc_time(1, SC_MS));
+            sc_time elapsed = sc_time_stamp() - t_start;
+            CHECK(done, "TEMT asserted within 1 ms");
+            if (elapsed > sc_time(130, SC_US)) {
+                printf("    Observed TX duration = %s (expected ~87 us)\n",
+                       elapsed.to_string().c_str());
+            }
+            CHECK(elapsed <= sc_time(130, SC_US),
+                  "TX duration after slow->fast baud switch must be <= 130 us");
+
+            wait(50, SC_US);
+            bool phy_decoded_z = (dut.phy.rx_history.size() > hist_before) &&
+                                 (dut.phy.rx_history.back() == 'Z');
+            CHECK(phy_decoded_z, "115200 PHY must cleanly decode first byte 'Z' after baud switch");
 
             reset_uart_defaults();
             end_test(tname);
