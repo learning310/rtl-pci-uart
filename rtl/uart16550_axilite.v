@@ -71,8 +71,15 @@ module uart16550_axilite (
     input  wire        ri_n,
     input  wire        dcd_n,
 
-    // Active-high level-triggered Interrupt Output
-    output wire        irq
+    // Active-high level-triggered Interrupt Output (combined 16550A IRQ)
+    output wire        irq,
+
+    // Per-source active-high interrupt outputs for multi-vector MSI-X routing:
+    //   irq_vec[0] : RX Data Available / Character Timeout (RDA | CTI)
+    //   irq_vec[1] : Transmitter Holding Register Empty (THRE)
+    //   irq_vec[2] : Receiver Line Status (RLS: OE/PE/FE/BI)
+    //   irq_vec[3] : Modem Status (MSI: DCTS/DDSR/TERI/DDCD)
+    output wire [3:0]  irq_vec
 );
 
     // Unused AXI protection / sub-word write address bits
@@ -666,6 +673,7 @@ module uart16550_axilite (
 
     wire [7:0] iir_val = {fcr_fifo_en, fcr_fifo_en, 2'b00, iir_id};
     assign irq = (iir_id != 4'b0001);
+    assign irq_vec = {msi_pending, rls_pending, thre_pending, (rda_pending || cti_pending)};
 
     // Register read word mux (natural 32-bit lanes; RAZ for offsets 8..15)
     always @(*) begin

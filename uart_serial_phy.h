@@ -4,7 +4,7 @@
 //
 // Connects Verilator-compiled NS16550A Verilog RTL (Vuart16550_axilite) to:
 //   1. PCI BAR0 via libsystemctlm-soc's tlm2axilite_bridge<4, 32>
-//   2. PCI Legacy INTA# via rtl.irq -> pci_device_base::irq[0]
+//   2. PCI Legacy INTA# / MSI-X vectors via rtl.irq / rtl.irq_vec -> pci_device_base::irq[]
 //   3. Real bit-level UART serial wire monitor/injector (UartSerialPhy)
 //      attached to RTL's txd/rxd pins.
 
@@ -21,6 +21,7 @@
 #include <cstring>
 #include <deque>
 #include <string>
+#include <vector>
 
 #include "systemc.h"
 #include "tlm.h"
@@ -253,9 +254,11 @@ public:
     sc_core::sc_signal<bool> sig_ri_n;
     sc_core::sc_signal<bool> sig_dcd_n;
     sc_core::sc_signal<bool> sig_irq;
+    sc_core::sc_signal<sc_dt::sc_bv<4> > sig_irq_vec;
 
     uint64_t reg_read_count;
     uint64_t reg_write_count;
+    uint64_t irq_raise_count;
 
     SC_HAS_PROCESS(PciUart16550Rtl);
 
@@ -263,8 +266,9 @@ public:
                     uint32_t baud = 115200,
                     bool auto_respond = true,
                     bool verbose = true,
-                    unsigned int nr_bars = 1)
-        : pci_device_base(name, nr_bars, 1 /* 1 Legacy IRQ */),
+                    unsigned int nr_bars = 1,
+                    unsigned int nr_irqs = 1)
+        : pci_device_base(name, nr_bars, nr_irqs ? nr_irqs : 1),
           rst("rst"),
           clk("uart_clk", sc_core::sc_time(UART_CLK_PERIOD_PS, sc_core::SC_PS)),
           rst_n("rst_n"),
@@ -281,8 +285,11 @@ public:
           sig_ri_n("sig_ri_n"),
           sig_dcd_n("sig_dcd_n"),
           sig_irq("sig_irq"),
+          sig_irq_vec("sig_irq_vec"),
           reg_read_count(0),
           reg_write_count(0),
+          irq_raise_count(0),
+          irq_prev(nr_irqs ? nr_irqs : 1, false),
           bridge_init_sk("bridge_init_sk")
     {
         // Default modem status inputs (active-low): CTS & DSR active, RI & DCD inactive
@@ -339,20 +346,22 @@ public:
         rtl.ri_n(sig_ri_n);
         rtl.dcd_n(sig_dcd_n);
         rtl.irq(sig_irq);
+        rtl.irq_vec(sig_irq_vec);
 
         // Connect serial PHY to RTL txd / rxd
         phy.txd(sig_txd);
         phy.rxd(sig_rxd);
 
-        // Propagate inverted reset and RTL IRQ -> PCI IRQ[0]
+        // Propagate inverted reset and RTL IRQ -> PCI IRQ[] (INTx / MSI-X)
         SC_METHOD(rst_inverter);
         sensitive << rst;
 
         SC_METHOD(irq_forwarder);
-        sensitive << sig_irq;
+        sensitive << sig_irq << sig_irq_vec;
     }
 
 private:
+    std::vector<bool> irq_prev;
     tlm_utils::simple_initiator_socket<PciUart16550Rtl> bridge_init_sk;
 
     void rst_inverter()
@@ -362,7 +371,47 @@ private:
 
     void irq_forwarder()
     {
-        irq[0].write(sig_irq.read());
+        unsigned int n = irq.size();
+        if (n == 0) {
+            return;
+        }
+
+        auto drive_irq = [&](unsigned int idx, bool val) {
+            if (val && !irq_prev[idx]) {
+                irq_raise_count++;
+            }
+            irq_prev[idx] = val;
+            irq[idx].write(val);
+        };
+
+        if (n == 1) {
+            // Combined 16550A IRQ (Legacy INTx or single-vector MSI-X for stock 8250_pci)
+            drive_irq(0, sig_irq.read());
+            return;
+        }
+
+        uint32_t v = sig_irq_vec.read().to_uint();
+        bool rx = (v & 1U) != 0;
+        bool tx = (v & 2U) != 0;
+        bool rls = (v & 4U) != 0;
+        bool ms = (v & 8U) != 0;
+
+        if (n == 2) {
+            drive_irq(0, rx || rls || ms);
+            drive_irq(1, tx);
+        } else if (n == 3) {
+            drive_irq(0, rx);
+            drive_irq(1, tx);
+            drive_irq(2, rls || ms);
+        } else {
+            drive_irq(0, rx);
+            drive_irq(1, tx);
+            drive_irq(2, rls);
+            drive_irq(3, ms);
+            for (unsigned int i = 4; i < n; i++) {
+                drive_irq(i, false);
+            }
+        }
     }
 
     void bar_b_transport(int bar_nr,
@@ -401,9 +450,11 @@ private:
 
         bridge_init_sk->b_transport(trans, delay);
 
-        // Allow any RTL IRQ edge caused by this access (e.g. RBR/IIR/LSR clear)
-        // to propagate through irq_forwarder -> rp_irq before returning the
+        // Allow any RTL IRQ edge caused by this access (e.g. RBR/IIR/LSR clear
+        // or IER enable) to propagate through irq_forwarder (delta +1) and
+        // remoteport_tlm_wires::wire_update (delta +2) before returning the
         // Remote Port busaccess response to QEMU.
+        wait(sc_core::SC_ZERO_TIME);
         wait(sc_core::SC_ZERO_TIME);
     }
 };

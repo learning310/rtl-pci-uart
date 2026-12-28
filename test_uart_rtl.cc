@@ -19,6 +19,7 @@
 //  14. TX start-bit width accuracy at divisor > 1 (9600 baud)
 //  15. FCR[2] TX FIFO clear boundary race at TX_STOP -> TX_START/TX_IDLE
 //  16. AXI4-Lite WSTRB, word-aligned/multi-byte lanes, & BAR offset bounds
+//  17. Multi-vector MSI-X per-cause IRQ routing & rising-edge counting
 
 #define SC_INCLUDE_DYNAMIC_PROCESSES
 
@@ -72,10 +73,18 @@ public:
     tlm_utils::simple_target_socket<UartUnitTestTop> ats_req_sk;
     tlm_utils::simple_initiator_socket<UartUnitTestTop> ats_inv_sk;
 
+    tlm_utils::simple_initiator_socket<UartUnitTestTop> bar0_msix_sk;
+    tlm_utils::simple_initiator_socket<UartUnitTestTop> cfg_msix_sk;
+    tlm_utils::simple_target_socket<UartUnitTestTop> dma_msix_sk;
+    tlm_utils::simple_target_socket<UartUnitTestTop> ats_req_msix_sk;
+    tlm_utils::simple_initiator_socket<UartUnitTestTop> ats_inv_msix_sk;
+
     sc_signal<bool> rst;
     sc_signal<bool> irq_sig;
+    sc_signal<bool> irq_msix_sig[4];
 
     PciUart16550Rtl dut;
+    PciUart16550Rtl dut_msix;
     AXILiteProtocolChecker<4, 32> checker;
 
     bool passed;
@@ -89,9 +98,15 @@ public:
           dma_sk("dma_sk"),
           ats_req_sk("ats_req_sk"),
           ats_inv_sk("ats_inv_sk"),
+          bar0_msix_sk("bar0_msix_sk"),
+          cfg_msix_sk("cfg_msix_sk"),
+          dma_msix_sk("dma_msix_sk"),
+          ats_req_msix_sk("ats_req_msix_sk"),
+          ats_inv_msix_sk("ats_inv_msix_sk"),
           rst("rst"),
           irq_sig("irq_sig"),
           dut("dut", 115200, true, false),
+          dut_msix("dut_msix", 115200, false, false, 1, 4),
           checker("checker", make_pc_cfg()),
           passed(false),
           cur_test_fails(0),
@@ -111,6 +126,17 @@ public:
 
         dut.rst(rst);
         dut.irq[0](irq_sig);
+
+        bar0_msix_sk.bind(dut_msix.bar[0]);
+        cfg_msix_sk.bind(dut_msix.config);
+        dut_msix.dma.bind(dma_msix_sk);
+        dut_msix.ats_req.bind(ats_req_msix_sk);
+        ats_inv_msix_sk.bind(dut_msix.ats_inv);
+
+        dut_msix.rst(rst);
+        for (int i = 0; i < 4; i++) {
+            dut_msix.irq[i](irq_msix_sig[i]);
+        }
 
         checker.clk(dut.clk);
         checker.resetn(dut.rst_n);
@@ -189,12 +215,14 @@ private:
 #define CHECK(cond, msg) check_cond((cond), __FILE__, __LINE__, (msg))
 #define CHECK_EQ8(got, exp, expr) check_eq_u8((got), (exp), __FILE__, __LINE__, (expr))
 
-    tlm::tlm_response_status bus_access(tlm::tlm_command cmd,
-                                        uint64_t offset,
-                                        uint8_t *data,
-                                        unsigned int len,
-                                        uint8_t *be = nullptr,
-                                        unsigned int be_len = 0)
+    tlm::tlm_response_status bus_access_on(
+        tlm_utils::simple_initiator_socket<UartUnitTestTop> &sk,
+        tlm::tlm_command cmd,
+        uint64_t offset,
+        uint8_t *data,
+        unsigned int len,
+        uint8_t *be = nullptr,
+        unsigned int be_len = 0)
     {
         tlm::tlm_generic_payload tr;
         sc_time delay = SC_ZERO_TIME;
@@ -209,8 +237,32 @@ private:
         tr.set_dmi_allowed(false);
         tr.set_response_status(tlm::TLM_INCOMPLETE_RESPONSE);
 
-        bar0_sk->b_transport(tr, delay);
+        sk->b_transport(tr, delay);
         return tr.get_response_status();
+    }
+
+    tlm::tlm_response_status bus_access(tlm::tlm_command cmd,
+                                        uint64_t offset,
+                                        uint8_t *data,
+                                        unsigned int len,
+                                        uint8_t *be = nullptr,
+                                        unsigned int be_len = 0)
+    {
+        return bus_access_on(bar0_sk, cmd, offset, data, len, be, be_len);
+    }
+
+    uint8_t msix_reg_read(uint64_t offset)
+    {
+        uint8_t val = 0;
+        auto resp = bus_access_on(bar0_msix_sk, tlm::TLM_READ_COMMAND, offset, &val, 1);
+        CHECK(resp == tlm::TLM_OK_RESPONSE, "msix_reg_read TLM_OK_RESPONSE");
+        return val;
+    }
+
+    void msix_reg_write(uint64_t offset, uint8_t val)
+    {
+        auto resp = bus_access_on(bar0_msix_sk, tlm::TLM_WRITE_COMMAND, offset, &val, 1);
+        CHECK(resp == tlm::TLM_OK_RESPONSE, "msix_reg_write TLM_OK_RESPONSE");
     }
 
     uint8_t reg_read(uint64_t offset)
@@ -951,6 +1003,111 @@ private:
             CHECK_EQ8(rd23, 0x00, "16F: read from offset 23 returns 0x00");
 
             reset_uart_defaults();
+            end_test(tname);
+        }
+
+        // ---------------------------------------------------------------------
+        // TEST 17: Multi-vector MSI-X per-cause IRQ routing & rising-edge count
+        // ---------------------------------------------------------------------
+        {
+            const char *tname = "TEST 17: Multi-vector MSI-X per-cause IRQ routing";
+            begin_test(tname);
+
+            // Clean post-reset state: all 4 vectors must be deasserted
+            CHECK(!irq_msix_sig[0].read(), "17: vec0 (RX) low after reset");
+            CHECK(!irq_msix_sig[1].read(), "17: vec1 (TX) low after reset");
+            CHECK(!irq_msix_sig[2].read(), "17: vec2 (RLS) low after reset");
+            CHECK(!irq_msix_sig[3].read(), "17: vec3 (MS) low after reset");
+
+            // Program defaults (115200 8N1, FIFO enabled & cleared, IER=0)
+            msix_reg_write(UART_IER, 0x00);
+            msix_reg_write(UART_MCR, 0x00);
+            msix_reg_write(UART_LCR, 0x83);
+            msix_reg_write(UART_DLL, 0x01);
+            msix_reg_write(UART_DLM, 0x00);
+            msix_reg_write(UART_LCR, 0x03);
+            msix_reg_write(UART_FCR, 0x07);
+            (void)msix_reg_read(UART_LSR);
+            (void)msix_reg_read(UART_MSR);
+            (void)msix_reg_read(UART_IIR);
+
+            uint64_t base_raises = dut_msix.irq_raise_count;
+
+            // 17A: TX THRE -> only vector 1 asserts
+            msix_reg_write(UART_IER, 0x02);
+            CHECK(!irq_msix_sig[0].read(), "17A: vec0 low on THRE");
+            CHECK(irq_msix_sig[1].read(), "17A: vec1 high on THRE");
+            CHECK(!irq_msix_sig[2].read(), "17A: vec2 low on THRE");
+            CHECK(!irq_msix_sig[3].read(), "17A: vec3 low on THRE");
+            CHECK(dut_msix.irq_raise_count == base_raises + 1,
+                  "17A: irq_raise_count incremented by 1 for THRE");
+            CHECK_EQ8(msix_reg_read(UART_IIR) & 0x0F, 0x02, "17A: IIR reports THRE");
+            CHECK(!irq_msix_sig[1].read(), "17A: vec1 clears after IIR read");
+
+            // 17B: RX RDA via internal loopback -> only vector 0 asserts
+            msix_reg_write(UART_MCR, 0x10);
+            msix_reg_write(UART_IER, 0x01);
+            msix_reg_write(UART_TX, 0x5A);
+            wait(300, SC_US);
+            CHECK(irq_msix_sig[0].read(), "17B: vec0 high on RDA");
+            CHECK(!irq_msix_sig[1].read(), "17B: vec1 low on RDA");
+            CHECK(!irq_msix_sig[2].read(), "17B: vec2 low on RDA");
+            CHECK(!irq_msix_sig[3].read(), "17B: vec3 low on RDA");
+            CHECK_EQ8(msix_reg_read(UART_RX), 0x5A, "17B: RBR returns 0x5A");
+            CHECK(!irq_msix_sig[0].read(), "17B: vec0 clears after RBR read");
+
+            // 17C: Simultaneous RX RDA + TX THRE -> both vec0 and vec1 assert
+            // Write TX first (clears thre_ip) then enable both IER[0] and IER[1]
+            msix_reg_write(UART_TX, 0x3C);
+            msix_reg_write(UART_IER, 0x03);
+            wait(300, SC_US);
+            CHECK(irq_msix_sig[0].read(), "17C: vec0 high (simultaneous RDA)");
+            CHECK(irq_msix_sig[1].read(), "17C: vec1 high (simultaneous THRE)");
+            CHECK(!irq_msix_sig[2].read(), "17C: vec2 low (simultaneous)");
+            CHECK(!irq_msix_sig[3].read(), "17C: vec3 low (simultaneous)");
+            CHECK_EQ8(msix_reg_read(UART_RX), 0x3C, "17C: RBR returns 0x3C");
+            CHECK(!irq_msix_sig[0].read(), "17C: vec0 clears after RBR read");
+            CHECK(irq_msix_sig[1].read(), "17C: vec1 stays high after RBR read");
+            CHECK_EQ8(msix_reg_read(UART_IIR) & 0x0F, 0x02, "17C: IIR reports THRE");
+            CHECK(!irq_msix_sig[1].read(), "17C: vec1 clears after IIR read");
+
+            // 17D: RLS Overrun (16450 mode, 2 loopback bytes without reading RBR)
+            msix_reg_write(UART_IER, 0x00);
+            msix_reg_write(UART_FCR, 0x00);
+            msix_reg_write(UART_IER, 0x04);
+            msix_reg_write(UART_TX, 0x11);
+            wait(200, SC_US);
+            msix_reg_write(UART_TX, 0x22);
+            wait(200, SC_US);
+            CHECK(!irq_msix_sig[0].read(), "17D: vec0 low on RLS");
+            CHECK(!irq_msix_sig[1].read(), "17D: vec1 low on RLS");
+            CHECK(irq_msix_sig[2].read(), "17D: vec2 high on RLS overrun");
+            CHECK(!irq_msix_sig[3].read(), "17D: vec3 low on RLS");
+            CHECK((msix_reg_read(UART_LSR) & 0x02) != 0, "17D: LSR reports OE");
+            CHECK(!irq_msix_sig[2].read(), "17D: vec2 clears after LSR read");
+            (void)msix_reg_read(UART_RX);
+
+            // 17E: Modem Status (toggle RTS in loopback -> DCTS) -> only vec3 asserts
+            msix_reg_write(UART_IER, 0x00);
+            (void)msix_reg_read(UART_MSR);
+            msix_reg_write(UART_IER, 0x08);
+            msix_reg_write(UART_MCR, 0x12);
+            wait(20, SC_US);
+            CHECK(!irq_msix_sig[0].read(), "17E: vec0 low on MS");
+            CHECK(!irq_msix_sig[1].read(), "17E: vec1 low on MS");
+            CHECK(!irq_msix_sig[2].read(), "17E: vec2 low on MS");
+            CHECK(irq_msix_sig[3].read(), "17E: vec3 high on MS DCTS");
+            CHECK((msix_reg_read(UART_MSR) & 0x01) != 0, "17E: MSR reports DCTS");
+            CHECK(!irq_msix_sig[3].read(), "17E: vec3 clears after MSR read");
+
+            // Exact rising-edge count: THRE(1) + RDA(1) + sim(2) + RLS(1) + MS(1) = 6
+            CHECK(dut_msix.irq_raise_count == base_raises + 6,
+                  "17F: exact irq_raise_count (6 rising edges across 4 vectors)");
+
+            // Restore defaults on dut_msix
+            msix_reg_write(UART_IER, 0x00);
+            msix_reg_write(UART_MCR, 0x00);
+            msix_reg_write(UART_FCR, 0x07);
             end_test(tname);
         }
 

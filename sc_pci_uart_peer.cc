@@ -3,8 +3,9 @@
 // QEMU x86_64 Remote Port <-> SystemC/TLM-2.0 <-> Verilator 16550A PCI UART Peer
 //
 // Connects to QEMU's `remote-port-pci-device` via Xilinx libsystemctlm-soc's
-// `remoteport_tlm_pci_ep` (1 I/O or MMIO BAR, 1 legacy INTx IRQ) and drives
-// a real Verilator-compiled Verilog NS16550A UART RTL module over AXI4-Lite.
+// `remoteport_tlm_pci_ep` (1 I/O or MMIO BAR, Legacy INTx or MSI-X vectors)
+// and drives a real Verilator-compiled Verilog NS16550A UART RTL module over
+// AXI4-Lite.
 
 #define SC_INCLUDE_DYNAMIC_PROCESSES
 
@@ -45,8 +46,9 @@ static void close_trace_and_summary()
     }
     if (g_uart) {
         printf("[SystemC-RTL] Summary: reg_reads=%" PRIu64 " reg_writes=%" PRIu64
-               " phy_txd_bytes=%zu sim_time=%s\n",
+               " irq_raises=%" PRIu64 " phy_txd_bytes=%zu sim_time=%s\n",
                g_uart->reg_read_count, g_uart->reg_write_count,
+               g_uart->irq_raise_count,
                g_uart->phy.rx_history.size(),
                sc_time_stamp().to_string().c_str());
         fflush(stdout);
@@ -78,17 +80,19 @@ public:
                     sc_time quantum,
                     int nr_io_bars,
                     int nr_mmio_bars,
+                    int nr_irqs,
                     uint32_t baud)
         : sc_module(name),
           rp_pci_ep("rp_pci_ep",
                     nr_io_bars,
                     nr_mmio_bars,
-                    1 /* nr_irqs */,
+                    nr_irqs,
                     sk_descr,
                     remoteport_tlm_sync_loosely_timed_ptr,
                     true /* blocking_socket */),
           uart("pci_uart_rtl", baud, true /* auto_respond */, true /* verbose */,
-               static_cast<unsigned int>(nr_io_bars + nr_mmio_bars)),
+               static_cast<unsigned int>(nr_io_bars + nr_mmio_bars),
+               static_cast<unsigned int>(nr_irqs)),
           rst("rst")
     {
         tlm_utils::tlm_quantumkeeper::set_global_quantum(quantum);
@@ -122,9 +126,9 @@ private:
 static void usage(const char *prog)
 {
     fprintf(stderr,
-            "Usage: %s <socket-descr> [sync-quantum-ns] [--io|--mmio|--io-mmio] [--baud N] [--vcd file.vcd] [--wait]\n"
+            "Usage: %s <socket-descr> [sync-quantum-ns] [--io|--mmio|--io-mmio] [--msix] [--msix-vectors N] [--baud N] [--vcd file.vcd] [--wait]\n"
             "Example:\n"
-            "  %s unix:/tmp/qemu-cosim/qemu-rport-_machine_peripheral_rp0 100000 --io --wait\n",
+            "  %s unix:/tmp/qemu-cosim/qemu-rport-_machine_peripheral_rp0 100000 --io --msix --wait\n",
             prog, prog);
 }
 
@@ -141,6 +145,8 @@ int sc_main(int argc, char *argv[])
     uint64_t quantum_ns = 100000;
     int nr_io_bars = 1;
     int nr_mmio_bars = 0;
+    int nr_irqs = 1;
+    bool msix_mode = false;
     uint32_t baud = 115200;
     bool wait_sock = false;
     std::string vcd_path;
@@ -160,6 +166,18 @@ int sc_main(int argc, char *argv[])
         } else if (std::strcmp(argv[i], "--io") == 0) {
             nr_io_bars = 1;
             nr_mmio_bars = 0;
+        } else if (std::strcmp(argv[i], "--msix") == 0) {
+            msix_mode = true;
+        } else if (std::strcmp(argv[i], "--msix-vectors") == 0 && i + 1 < argc) {
+            const char *arg = argv[++i];
+            char *endptr = nullptr;
+            unsigned long parsed = strtoul(arg, &endptr, 10);
+            if (!arg[0] || !endptr || *endptr != '\0' || parsed < 1 || parsed > 2048UL) {
+                fprintf(stderr, "Invalid --msix-vectors value: %s (must be 1..2048)\n", arg);
+                return 1;
+            }
+            msix_mode = true;
+            nr_irqs = static_cast<int>(parsed);
         } else if (std::strcmp(argv[i], "--baud") == 0 && i + 1 < argc) {
             unsigned long parsed = strtoul(argv[++i], nullptr, 10);
             if (parsed == 0 || parsed > 1843200UL) {
@@ -197,14 +215,15 @@ int sc_main(int argc, char *argv[])
     }
 
     printf("[SystemC-RTL] Starting PCI 16550A RTL peer: socket=%s quantum=%" PRIu64
-           "ns io_bars=%d mmio_bars=%d baud=%u vcd=%s\n",
-           sk_descr, quantum_ns, nr_io_bars, nr_mmio_bars, baud,
+           "ns io_bars=%d mmio_bars=%d irq_mode=%s nr_irqs=%d baud=%u vcd=%s\n",
+           sk_descr, quantum_ns, nr_io_bars, nr_mmio_bars,
+           msix_mode ? "msix" : "intx", nr_irqs, baud,
            vcd_path.empty() ? "off" : vcd_path.c_str());
     fflush(stdout);
 
     PciUartCosimTop top("top", sk_descr,
                         sc_time(static_cast<double>(quantum_ns), SC_NS),
-                        nr_io_bars, nr_mmio_bars, baud);
+                        nr_io_bars, nr_mmio_bars, nr_irqs, baud);
     g_uart = &top.uart;
 
     std::atexit(close_trace_and_summary);
