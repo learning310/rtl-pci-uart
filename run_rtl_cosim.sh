@@ -10,6 +10,9 @@ set -e
 # "-device", "remote-port-pci-device,id=rppci0,rp-adaptor0=rp0,rp-chan0=0,vendor-id=0x9710,device-id=0x9900,subsys-vendor-id=0xa000,subsys-id=0x1000,revision=1,class-id=0x0700,prog-if=0x02,irq-pin=1,nr-io-bars=1,nr-mm-bars=0,bar-size0=8,msix-vectors=1",
 # MSI-X + MMIO BAR0（同上 NetMos ID，把上一行替换为）:
 # "-device", "remote-port-pci-device,id=rppci0,rp-adaptor0=rp0,rp-chan0=0,vendor-id=0x9710,device-id=0x9900,subsys-vendor-id=0xa000,subsys-id=0x1000,revision=1,class-id=0x0700,prog-if=0x02,irq-pin=1,nr-io-bars=0,nr-mm-bars=1,bar-size0=0x1000,msix-vectors=1",
+# 原生 PCIe Endpoint 模式（q35 挂载到 pcie-root-port，推荐搭配 MMIO BAR0，并将下方 BUS_MODE 改为 "--mmio"；若省略 bus=rp_port0 直挂 pcie.0 则为 RCiEP）:
+# "-device", "pcie-root-port,id=rp_port0,chassis=1,slot=1",
+# "-device", "remote-port-pci-device,id=rppci0,bus=rp_port0,rp-adaptor0=rp0,rp-chan0=0,vendor-id=0x9710,device-id=0x9900,subsys-vendor-id=0xa000,subsys-id=0x1000,revision=1,class-id=0x0700,prog-if=0x02,irq-pin=1,nr-io-bars=0,nr-mm-bars=1,bar-size0=0x1000,msix-vectors=1",
 # 多向量 MSI-X 模式（RX/TX/RLS/MS 各自独立向量）：把 QEMU 参数改为 msix-vectors=4，同时把下方 MSIX_VECTORS 改为 "4"
 # Legacy INTx 参考：
 # 默认 I/O BAR0 (1b36:0002, 标准 PCI 16550A):
