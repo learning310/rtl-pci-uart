@@ -62,7 +62,7 @@ public:
     UartSerialPhy(sc_core::sc_module_name name,
                   uint32_t baud = 115200,
                   bool respond = true,
-                  bool log_io = true)
+                  bool log_io = false)
         : sc_core::sc_module(name),
           txd("txd"),
           rxd("rxd"),
@@ -303,7 +303,7 @@ public:
     PciUart16550Rtl(sc_core::sc_module_name name,
                     uint32_t baud = 115200,
                     bool auto_respond = true,
-                    bool verbose = true,
+                    bool verbose = false,
                     unsigned int nr_bars = 1,
                     unsigned int nr_irqs = 1)
         : pci_device_base(name, nr_bars, nr_irqs ? nr_irqs : 1),

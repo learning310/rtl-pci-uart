@@ -42,6 +42,8 @@ ARGS=(
   "--msix-vectors" "$MSIX_VECTORS"
   "--baud" "$BAUD_RATE"
   "--wait"
+  # 如需打印 UART PHY 收发日志可取消下面这行的注释:
+  # "--verbose"
   # 如需抓 RTL 波形可取消下面这行的注释:
   # "--vcd" "${COSIM_DIR}/uart.vcd"
 )

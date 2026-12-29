@@ -81,7 +81,8 @@ public:
                     int nr_io_bars,
                     int nr_mmio_bars,
                     int nr_irqs,
-                    uint32_t baud)
+                    uint32_t baud,
+                    bool verbose = false)
         : sc_module(name),
           rp_pci_ep("rp_pci_ep",
                     nr_io_bars,
@@ -90,7 +91,7 @@ public:
                     sk_descr,
                     remoteport_tlm_sync_loosely_timed_ptr,
                     true /* blocking_socket */),
-          uart("pci_uart_rtl", baud, true /* auto_respond */, true /* verbose */,
+          uart("pci_uart_rtl", baud, true /* auto_respond */, verbose,
                static_cast<unsigned int>(nr_io_bars + nr_mmio_bars),
                static_cast<unsigned int>(nr_irqs)),
           rst("rst")
@@ -133,7 +134,7 @@ private:
 static void usage(const char *prog)
 {
     fprintf(stderr,
-            "Usage: %s <socket-descr> [sync-quantum-ns] [--io|--mmio|--io-mmio] [--msix] [--msix-vectors N] [--baud N] [--vcd file.vcd] [--wait]\n"
+            "Usage: %s <socket-descr> [sync-quantum-ns] [--io|--mmio|--io-mmio] [--msix] [--msix-vectors N] [--baud N] [--vcd file.vcd] [--verbose] [--wait]\n"
             "Example:\n"
             "  %s unix:/tmp/qemu-cosim/qemu-rport-_machine_peripheral_rp0 100000 --io --msix --wait\n",
             prog, prog);
@@ -156,6 +157,7 @@ int sc_main(int argc, char *argv[])
     bool msix_mode = false;
     uint32_t baud = 115200;
     bool wait_sock = false;
+    bool verbose = false;
     std::string vcd_path;
 
     int i = 2;
@@ -201,6 +203,8 @@ int sc_main(int argc, char *argv[])
             baud = static_cast<uint32_t>(parsed);
         } else if (std::strcmp(argv[i], "--vcd") == 0 && i + 1 < argc) {
             vcd_path = argv[++i];
+        } else if (std::strcmp(argv[i], "--verbose") == 0) {
+            verbose = true;
         } else if (std::strcmp(argv[i], "--wait") == 0) {
             wait_sock = true;
         } else {
@@ -232,15 +236,16 @@ int sc_main(int argc, char *argv[])
     }
 
     printf("[SystemC-RTL] Starting PCI 16550A RTL peer: socket=%s quantum=%" PRIu64
-           "ns io_bars=%d mmio_bars=%d irq_mode=%s nr_irqs=%d baud=%u vcd=%s\n",
+           "ns io_bars=%d mmio_bars=%d irq_mode=%s nr_irqs=%d baud=%u verbose=%s vcd=%s\n",
            sk_descr, quantum_ns, nr_io_bars, nr_mmio_bars,
            msix_mode ? "msix" : "intx", nr_irqs, baud,
+           verbose ? "on" : "off",
            vcd_path.empty() ? "off" : vcd_path.c_str());
     fflush(stdout);
 
     PciUartCosimTop top("top", sk_descr,
                         sc_time(static_cast<double>(quantum_ns), SC_NS),
-                        nr_io_bars, nr_mmio_bars, nr_irqs, baud);
+                        nr_io_bars, nr_mmio_bars, nr_irqs, baud, verbose);
     g_uart = &top.uart;
 
     struct CleanupGuard {
