@@ -213,8 +213,13 @@ int sc_main(int argc, char *argv[])
         }
     }
 
-    std::signal(SIGINT, sig_handler);
-    std::signal(SIGTERM, sig_handler);
+    struct sigaction sa;
+    std::memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = sig_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0; // Do not set SA_RESTART so blocking I/O can return EINTR
+    sigaction(SIGINT, &sa, nullptr);
+    sigaction(SIGTERM, &sa, nullptr);
 
     if (wait_sock && std::strncmp(sk_descr, "unix:", 5) == 0) {
         const char *sock_file = sk_descr + 5;
