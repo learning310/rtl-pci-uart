@@ -49,7 +49,7 @@ static void close_trace_and_summary()
                " irq_raises=%" PRIu64 " phy_txd_bytes=%zu sim_time=%s\n",
                g_uart->reg_read_count, g_uart->reg_write_count,
                g_uart->irq_raise_count,
-               g_uart->phy.rx_history.size(),
+               g_uart->phy.total_rx_bytes,
                sc_time_stamp().to_string().c_str());
         fflush(stdout);
         g_uart = nullptr;

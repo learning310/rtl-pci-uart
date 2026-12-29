@@ -51,8 +51,11 @@ public:
     bool verbose;
     uint32_t baud_rate;
 
-    // Captured bytes decoded from RTL txd pin
+    // Captured bytes decoded from RTL txd pin (bounded ring/window)
+    static constexpr size_t MAX_RX_HISTORY = 65536;
+    static constexpr size_t MAX_LINE_BUF   = 1024;
     std::string rx_history;
+    size_t total_rx_bytes;
 
     SC_HAS_PROCESS(UartSerialPhy);
 
@@ -65,7 +68,9 @@ public:
           rxd("rxd"),
           auto_respond(respond),
           verbose(log_io),
-          baud_rate(baud)
+          baud_rate(baud),
+          total_rx_bytes(0),
+          ansi_state(0)
     {
         SC_THREAD(txd_monitor_thread);
         SC_THREAD(rxd_driver_thread);
@@ -89,6 +94,7 @@ private:
     std::deque<uint8_t> rxd_queue;
     sc_core::sc_event rxd_ev;
     std::string line_buf;
+    int ansi_state; // 0: normal, 1: saw ESC, 2: inside CSI (ESC [ ...)
 
     sc_core::sc_time bit_period() const
     {
@@ -98,17 +104,46 @@ private:
 
     void handle_decoded_byte(uint8_t ch)
     {
+        total_rx_bytes++;
+        if (rx_history.size() >= MAX_RX_HISTORY) {
+            rx_history.erase(0, MAX_RX_HISTORY / 2);
+        }
         rx_history.push_back(static_cast<char>(ch));
 
         if (!auto_respond) {
             return;
         }
 
+        // Filter ANSI escape / CSI sequences (e.g. UEFI ESC[2J, ESC[1;1H)
+        if (ansi_state == 1) {
+            if (ch == '[') {
+                ansi_state = 2;
+                return;
+            }
+            ansi_state = 0;
+            return;
+        } else if (ansi_state == 2) {
+            if (ch >= 0x40 && ch <= 0x7E) {
+                ansi_state = 0; // Final byte of CSI sequence
+                return;
+            }
+            if (ch >= 0x20 && ch <= 0x3F) {
+                return; // CSI parameter/intermediate byte
+            }
+            // Aborted/malformed CSI sequence (e.g. control char): resync
+            ansi_state = 0;
+        }
+
+        if (ch == 0x1B) {
+            ansi_state = 1;
+            line_buf.clear();
+            return;
+        }
         if (ch == '\r') {
             return;
         }
-        if (ch == 0x1B || ch == 0x00 || (ch != '\n' && (ch < 0x20 || ch > 0x7E))) {
-            // Firmware/UEFI binary or ANSI control noise: discard stale buffer
+        if (ch == 0x00 || (ch != '\n' && (ch < 0x20 || ch > 0x7E))) {
+            // Firmware/UEFI binary or control noise: discard stale buffer
             line_buf.clear();
             return;
         }
@@ -141,15 +176,18 @@ private:
                 }
                 queue_rx_string(reply);
             }
-        } else {
+        } else if (line_buf.size() < MAX_LINE_BUF) {
             line_buf.push_back(static_cast<char>(ch));
         }
     }
 
     void txd_monitor_thread()
     {
-        // Wait for line idle high after reset
+        // Wait for line idle high after reset (handles extended reset durations)
         wait(sc_core::sc_time(2, sc_core::SC_US));
+        while (!txd.read()) {
+            wait(txd.posedge_event());
+        }
 
         while (true) {
             // Wait for start bit (falling edge / low level on txd)
