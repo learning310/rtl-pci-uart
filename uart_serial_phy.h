@@ -464,18 +464,31 @@ private:
         uint64_t addr = trans.get_address();
         unsigned int len = trans.get_data_length();
 
+        if (len == 0) {
+            trans.set_response_status(tlm::TLM_BURST_ERROR_RESPONSE);
+            return;
+        }
+
         // Guard beyond the 4-bit AXI4-Lite slave address window [0..15] to prevent
         // silent address truncation / modulo-16 aliasing into UART registers.
         if (addr >= 16ULL) {
             if (trans.is_read() && trans.get_data_ptr() != nullptr) {
-                std::memset(trans.get_data_ptr(), 0, len);
+                unsigned char *data_ptr = trans.get_data_ptr();
+                unsigned char *be_ptr = trans.get_byte_enable_ptr();
+                unsigned int be_len = trans.get_byte_enable_length();
+                for (unsigned int k = 0; k < len; k++) {
+                    if (be_ptr == nullptr || be_len == 0 ||
+                        be_ptr[k % be_len] != TLM_BYTE_DISABLED) {
+                        data_ptr[k] = 0;
+                    }
+                }
             }
             trans.set_response_status(tlm::TLM_OK_RESPONSE);
             return;
         }
 
         // With aligner disabled, reject transactions that exceed or cross a 32-bit word.
-        if (len == 0 || len > 4 || ((addr & 3ULL) + len) > 4ULL) {
+        if (len > 4 || ((addr & 3ULL) + len) > 4ULL) {
             trans.set_response_status(tlm::TLM_BURST_ERROR_RESPONSE);
             return;
         }
