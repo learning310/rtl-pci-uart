@@ -24,8 +24,9 @@ set -e
 COSIM_DIR="/tmp/qemu-cosim"
 SIM_BIN="./sc_pci_uart_peer"
 
-# 清理并重建联合仿真通信目录
-rm -rf "$COSIM_DIR" && mkdir -p "$COSIM_DIR"
+# 确保联合仿真通信目录存在，并仅清理本设备的旧 socket
+mkdir -p "$COSIM_DIR"
+rm -f "${COSIM_DIR}/rp0.sock"
 
 # 与 QEMU -chardev socket 的 path 保持一致
 SOCKET_ADDR="unix:${COSIM_DIR}/rp0.sock"
