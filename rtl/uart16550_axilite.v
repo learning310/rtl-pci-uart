@@ -854,7 +854,11 @@ module uart16550_axilite (
                                                 - (lsr_clr_head_err ? 5'd1 : 5'd0);
                         end else begin
                             lsr_oe <= 1'b1;
-                            if (lsr_clr_head_err && (rx_err_count > 5'd0)) begin
+                            if (!fcr_fifo_en) begin
+                                // 16450 mode: newly received byte overwrites RBR
+                                rx_fifo[rx_rptr] <= rx_push_entry;
+                                rx_err_count     <= rx_push_has_err ? 5'd1 : 5'd0;
+                            end else if (lsr_clr_head_err && (rx_err_count > 5'd0)) begin
                                 rx_err_count <= rx_err_count - 5'd1;
                             end
                         end
