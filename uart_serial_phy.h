@@ -448,7 +448,38 @@ private:
             reg_write_count++;
         }
 
-        bridge_init_sk->b_transport(trans, delay);
+        // Split multi-byte reads into 1-byte AXI4-Lite accesses so per-register
+        // read side-effects (RBR pop, IIR THRE clear, LSR/MSR clear) fire for
+        // every enabled byte lane (AXI4-Lite has no ARSIZE/ARSTRB).
+        if (trans.is_read() && len > 1 && trans.get_data_ptr() != nullptr) {
+            unsigned char *data_ptr = trans.get_data_ptr();
+            unsigned char *be_ptr = trans.get_byte_enable_ptr();
+            unsigned int be_len = trans.get_byte_enable_length();
+            for (unsigned int k = 0; k < len; k++) {
+                if (be_ptr != nullptr && be_len > 0 &&
+                    be_ptr[k % be_len] == TLM_BYTE_DISABLED) {
+                    continue;
+                }
+                tlm::tlm_generic_payload sub;
+                sub.set_command(tlm::TLM_READ_COMMAND);
+                sub.set_address(addr + k);
+                sub.set_data_ptr(&data_ptr[k]);
+                sub.set_data_length(1);
+                sub.set_streaming_width(1);
+                sub.set_byte_enable_ptr(nullptr);
+                sub.set_byte_enable_length(0);
+                sub.set_dmi_allowed(false);
+                sub.set_response_status(tlm::TLM_INCOMPLETE_RESPONSE);
+                bridge_init_sk->b_transport(sub, delay);
+                if (sub.get_response_status() != tlm::TLM_OK_RESPONSE) {
+                    trans.set_response_status(sub.get_response_status());
+                    return;
+                }
+            }
+            trans.set_response_status(tlm::TLM_OK_RESPONSE);
+        } else {
+            bridge_init_sk->b_transport(trans, delay);
+        }
 
         // Allow any RTL IRQ edge caused by this access (e.g. RBR/IIR/LSR clear
         // or IER enable) to propagate through irq_forwarder (delta +1) and
