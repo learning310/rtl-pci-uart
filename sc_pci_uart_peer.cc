@@ -160,7 +160,12 @@ int sc_main(int argc, char *argv[])
 
     int i = 2;
     if (i < argc && argv[i][0] != '-') {
-        quantum_ns = strtoull(argv[i], nullptr, 10);
+        char *endptr = nullptr;
+        quantum_ns = strtoull(argv[i], &endptr, 10);
+        if (!argv[i][0] || !endptr || *endptr != '\0' || quantum_ns == 0) {
+            fprintf(stderr, "Invalid sync-quantum-ns value: %s (must be > 0)\n", argv[i]);
+            return 1;
+        }
         i++;
     }
     for (; i < argc; i++) {
@@ -186,9 +191,11 @@ int sc_main(int argc, char *argv[])
             msix_mode = true;
             nr_irqs = static_cast<int>(parsed);
         } else if (std::strcmp(argv[i], "--baud") == 0 && i + 1 < argc) {
-            unsigned long parsed = strtoul(argv[++i], nullptr, 10);
-            if (parsed == 0 || parsed > 1843200UL) {
-                fprintf(stderr, "Invalid --baud value: %lu (must be 1..1843200)\n", parsed);
+            const char *arg = argv[++i];
+            char *endptr = nullptr;
+            unsigned long parsed = strtoul(arg, &endptr, 10);
+            if (!arg[0] || !endptr || *endptr != '\0' || parsed == 0 || parsed > 1843200UL) {
+                fprintf(stderr, "Invalid --baud value: %s (must be 1..1843200)\n", arg);
                 return 1;
             }
             baud = static_cast<uint32_t>(parsed);
