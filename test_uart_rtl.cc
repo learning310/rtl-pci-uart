@@ -1035,6 +1035,22 @@ private:
             CHECK_EQ8(reg_read(UART_IIR) & 0x0F, 0x02, "16G: IIR reports THRE (0x02)");
             reg_write(UART_IER, 0x00);
 
+            // 16H: 1-byte TLM read with TLM_BYTE_DISABLED must NOT pop RBR
+            CHECK(wait_temt(sc_time(1, SC_MS)), "16H: wait TSR idle before loopback");
+            reset_uart_defaults();
+            reg_write(UART_MCR, 0x10); // LOOP=1
+            reg_write(UART_TX, 0x42);
+            wait(200, SC_US);
+            CHECK((reg_read(UART_LSR) & 0x01) != 0, "16H: RBR has loopback byte before disabled read");
+            uint8_t rd_dis = 0xEE;
+            uint8_t be_dis = TLM_BYTE_DISABLED;
+            auto resp_rd_dis = bus_access(tlm::TLM_READ_COMMAND, UART_RX,
+                                          &rd_dis, 1, &be_dis, 1);
+            CHECK(resp_rd_dis == tlm::TLM_OK_RESPONSE, "16H: disabled 1B read returns OK");
+            CHECK_EQ8(rd_dis, 0xEE, "16H: disabled 1B read must not overwrite caller buffer");
+            CHECK((reg_read(UART_LSR) & 0x01) != 0, "16H: disabled 1B read must not pop RBR");
+            CHECK_EQ8(reg_read(UART_RX), 0x42, "16H: RBR still holds 0x42 after disabled read");
+
             reset_uart_defaults();
             end_test(tname);
         }

@@ -481,6 +481,21 @@ private:
         }
 
         if (trans.is_read()) {
+            unsigned char *be_ptr = trans.get_byte_enable_ptr();
+            unsigned int be_len = trans.get_byte_enable_length();
+            if (be_ptr != nullptr && be_len > 0) {
+                bool any_enabled = false;
+                for (unsigned int k = 0; k < len; k++) {
+                    if (be_ptr[k % be_len] != TLM_BYTE_DISABLED) {
+                        any_enabled = true;
+                        break;
+                    }
+                }
+                if (!any_enabled) {
+                    trans.set_response_status(tlm::TLM_OK_RESPONSE);
+                    return;
+                }
+            }
             reg_read_count++;
         } else if (trans.is_write()) {
             reg_write_count++;
