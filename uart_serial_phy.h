@@ -219,6 +219,7 @@ private:
                 // baud rate before Linux sets 115200): wait for line idle high
                 // and discard partial line buffer so boot noise never corrupts
                 // subsequent protocol lines.
+                ansi_state = 0;
                 line_buf.clear();
                 while (!txd.read()) {
                     wait(txd.posedge_event());
