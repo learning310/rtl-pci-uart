@@ -106,6 +106,13 @@ public:
         SC_THREAD(stop_watcher);
     }
 
+    ~PciUartCosimTop() override
+    {
+        if (g_uart == &uart) {
+            g_uart = nullptr;
+        }
+    }
+
 private:
     void pull_reset()
     {
@@ -195,6 +202,9 @@ int sc_main(int argc, char *argv[])
         }
     }
 
+    std::signal(SIGINT, sig_handler);
+    std::signal(SIGTERM, sig_handler);
+
     if (wait_sock && std::strncmp(sk_descr, "unix:", 5) == 0) {
         const char *sock_file = sk_descr + 5;
         struct stat st;
@@ -226,9 +236,10 @@ int sc_main(int argc, char *argv[])
                         nr_io_bars, nr_mmio_bars, nr_irqs, baud);
     g_uart = &top.uart;
 
+    struct CleanupGuard {
+        ~CleanupGuard() { close_trace_and_summary(); }
+    } cleanup_guard;
     std::atexit(close_trace_and_summary);
-    std::signal(SIGINT, sig_handler);
-    std::signal(SIGTERM, sig_handler);
 
     if (!vcd_path.empty()) {
         sc_start(SC_ZERO_TIME);
@@ -238,6 +249,5 @@ int sc_main(int argc, char *argv[])
     }
 
     sc_start();
-    close_trace_and_summary();
     return 0;
 }
