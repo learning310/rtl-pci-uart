@@ -527,10 +527,11 @@ module uart16550_axilite (
                             rx_tick_cnt <= 4'd0;
                             rx_push     <= 1'b1;
                             // Entry = {BI, FE, PE, data[7:0]}
+                            // Suppress PE when Break (all-zero frame + low stop bit) is detected
                             rx_push_entry <= {
-                                (!rxd_eff && rx_all_zero), // BI
-                                (!rxd_eff && !rx_all_zero),// FE
-                                rx_parity_err,             // PE
+                                (!rxd_eff && rx_all_zero),                     // BI
+                                (!rxd_eff && !rx_all_zero),                    // FE
+                                (rx_parity_err && !(!rxd_eff && rx_all_zero)), // PE
                                 (rx_shift & rx_data_mask)
                             };
                             rx_state <= rxd_eff ? RX_IDLE : RX_WAIT_HIGH;
@@ -808,12 +809,17 @@ module uart16550_axilite (
 
             // -----------------------------------------------------------------
             // THRE Interrupt Pending Flag (16550A exact semantics)
+            // Note: In multi-vector MSI-X mode (irq_vec), reading IIR only clears
+            // thre_ip when THRE is the highest-priority pending interrupt
+            // (iir_id == 4'b0010); independent TX ISRs should mask IER[1] when
+            // the TX queue is empty.
             // -----------------------------------------------------------------
-            if (tx_push) begin
+            if (tx_fifo_clr) begin
+                // TX FIFO clear takes precedence over a same-cycle THR write
+                thre_ip <= 1'b1;
+            end else if (tx_push) begin
                 // Writing THR clears THRE interrupt
                 thre_ip <= 1'b0;
-            end else if (tx_fifo_clr) begin
-                thre_ip <= 1'b1;
             end else if (tx_pop && (tx_count == 5'd1)) begin
                 // TX FIFO just became empty
                 thre_ip <= 1'b1;

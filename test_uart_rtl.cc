@@ -782,6 +782,21 @@ private:
             CHECK_EQ8(reg_read(UART_LSR) & 0x10, 0x00, "Part D (BI): 2nd LSR read must have BI=0");
             CHECK_EQ8(reg_read(UART_RX), 0x00, "Part D (BI): Break pushes 0x00 into RBR");
 
+            // Part D2: Break under Odd parity (8O1) must set BI=1 without spurious PE=1
+            reg_write(UART_LCR, 0x0B); // 8-bit, Odd parity, 1 stop
+            reg_write(UART_FCR, 0x07);
+            reg_write(UART_MCR, 0x10); // LOOP=1
+            reg_write(UART_LCR, 0x4B); // Set Break = 1
+            wait(200, SC_US);
+            reg_write(UART_LCR, 0x0B); // Clear Break
+            wait(50, SC_US);
+
+            CHECK(irq_sig.read(), "Part D2 (BI+8O1): RLS IRQ must assert on Break");
+            uint8_t lsr_brk_odd = reg_read(UART_LSR);
+            CHECK_EQ8(lsr_brk_odd & 0x1D, 0x11, "Part D2 (BI+8O1): BI=1, FE=0, PE=0, DR=1");
+            CHECK(!irq_sig.read(), "Part D2 (BI+8O1): RLS IRQ clears on LSR read");
+            CHECK_EQ8(reg_read(UART_RX), 0x00, "Part D2 (BI+8O1): Break pushes 0x00 into RBR");
+
             reset_uart_defaults();
             end_test(tname);
         }
@@ -1001,6 +1016,24 @@ private:
             auto resp_r23 = bus_access(tlm::TLM_READ_COMMAND, 23, &rd23, 1);
             CHECK(resp_r23 == tlm::TLM_OK_RESPONSE, "16F: offset 23 read returns OK (RAZ)");
             CHECK_EQ8(rd23, 0x00, "16F: read from offset 23 returns 0x00");
+
+            // 16G: Same-cycle THR push + FCR[2] TX FIFO clear (WSTRB=4'b0101)
+            // TX FIFO clear wins over THR push, so THRE and THRE IRQ must both assert.
+            reset_uart_defaults();
+            reg_write(UART_IER, 0x02); // Enable THRE IRQ
+            reg_write(UART_TX, 0x11);
+            reg_write(UART_TX, 0x22);
+            CHECK((reg_read(UART_LSR) & 0x20) == 0, "16G: TX FIFO non-empty before combined write");
+            uint8_t wr_thr_fcr[4] = {0xAA, 0x00, 0x05, 0x00}; // THR=0xAA, FCR=FIFO_EN|TX_CLR
+            uint8_t be_thr_fcr[4] = {
+                TLM_BYTE_ENABLED, TLM_BYTE_DISABLED, TLM_BYTE_ENABLED, TLM_BYTE_DISABLED
+            };
+            auto resp_tf = bus_access(tlm::TLM_WRITE_COMMAND, 0, wr_thr_fcr, 4, be_thr_fcr, 4);
+            CHECK(resp_tf == tlm::TLM_OK_RESPONSE, "16G: combined THR+FCR write returns OK");
+            CHECK((reg_read(UART_LSR) & 0x20) != 0, "16G: LSR.THRE=1 after TX FIFO clear");
+            CHECK(irq_sig.read(), "16G: THRE IRQ must assert when TX FIFO clear wins over THR push");
+            CHECK_EQ8(reg_read(UART_IIR) & 0x0F, 0x02, "16G: IIR reports THRE (0x02)");
+            reg_write(UART_IER, 0x00);
 
             reset_uart_defaults();
             end_test(tname);
