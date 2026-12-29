@@ -21,12 +21,17 @@ set -e
 # "-device", "remote-port-pci-device,id=rppci0,rp-adaptor0=rp0,rp-chan0=0,vendor-id=0x151f,device-id=0x0000,revision=1,class-id=0x0700,prog-if=0x02,irq-pin=1,nr-io-bars=0,nr-mm-bars=1,bar-size0=0x1000",
 # ==============================================================================
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 COSIM_DIR="/tmp/qemu-cosim"
-SIM_BIN="./sc_pci_uart_peer"
+SIM_BIN="${SCRIPT_DIR}/sc_pci_uart_peer"
 
-# 确保联合仿真通信目录存在，并仅清理本设备的旧 socket
+# 确保联合仿真通信目录存在；仅在 socket 未被监听时清理，避免误删已启动的 QEMU socket
 mkdir -p "$COSIM_DIR"
-rm -f "${COSIM_DIR}/rp0.sock"
+SOCK_PATH="${COSIM_DIR}/rp0.sock"
+if [ -e "$SOCK_PATH" ] && command -v ss >/dev/null 2>&1 && \
+   ! ss -xlH 2>/dev/null | awk -v p="$SOCK_PATH" '$5 == p { found=1 } END { exit !found }'; then
+  rm -f "$SOCK_PATH"
+fi
 
 # 与 QEMU -chardev socket 的 path 保持一致
 SOCKET_ADDR="unix:${COSIM_DIR}/rp0.sock"
@@ -48,4 +53,4 @@ ARGS=(
   # "--vcd" "${COSIM_DIR}/uart.vcd"
 )
 
-exec "$SIM_BIN" "${ARGS[@]}"
+exec "$SIM_BIN" "${ARGS[@]}" "$@"

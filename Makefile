@@ -1,12 +1,15 @@
 # Makefile for Verilator + SystemC/TLM-2.0 NS16550A PCI UART Co-Simulation
 
-SYSTEMC        := /home/alansong/cosim/systemc-install
-SYSTEMC_INC    := $(SYSTEMC)/include
-SYSTEMC_LIB    := $(SYSTEMC)/lib
-VERILATOR_DIR  := /home/alansong/cosim/verilator-install
-VERILATOR      := $(VERILATOR_DIR)/bin/verilator
-VERILATOR_ROOT := $(VERILATOR_DIR)/share/verilator
-LIBSOC         := /home/alansong/cosim/libsystemctlm-soc
+SYSTEMC        ?= /home/alansong/cosim/systemc-install
+SYSTEMC_INC    ?= $(SYSTEMC)/include
+SYSTEMC_LIB    ?= $(SYSTEMC)/lib
+VERILATOR_DIR  ?= /home/alansong/cosim/verilator-install
+VERILATOR      ?= $(VERILATOR_DIR)/bin/verilator
+VERILATOR_ROOT ?= $(VERILATOR_DIR)/share/verilator
+LIBSOC         ?= /home/alansong/cosim/libsystemctlm-soc
+
+# Avoid passing -isystem /usr/include which breaks GCC's #include_next
+SYSTEMC_INC_FLAG := $(if $(filter /usr/include,$(SYSTEMC_INC)),,-isystem $(SYSTEMC_INC))
 
 RTL_TOP        := uart16550_axilite
 RTL_SRC        := rtl/$(RTL_TOP).v
@@ -20,7 +23,7 @@ CXXFLAGS := -std=gnu++17 -O3 -g -Wall -Wno-unused-parameter -Wno-sign-compare \
             -DSC_ALLOW_DEPRECATED_IEEE_API -DVM_TRACE=1
 CFLAGS   := -O2 -g -Wall
 
-CPPFLAGS := -isystem $(SYSTEMC_INC) \
+CPPFLAGS := $(SYSTEMC_INC_FLAG) \
             -isystem $(VERILATOR_ROOT)/include \
             -isystem $(VERILATOR_ROOT)/include/vltstd \
             -I$(VOBJ_DIR) \
@@ -65,11 +68,11 @@ RP_OBJS := \
 all: test_uart_rtl sc_pci_uart_peer
 
 $(VMODEL_H) $(VMODEL_LIB) $(VERILATED_OBJS) &: $(RTL_SRC)
-	SYSTEMC_INCLUDE=$(SYSTEMC_INC) SYSTEMC_LIBDIR=$(SYSTEMC_LIB) \
+	env -u VERILATOR_ROOT SYSTEMC_INCLUDE=$(SYSTEMC_INC) SYSTEMC_LIBDIR=$(SYSTEMC_LIB) \
 		$(VERILATOR) $(VFLAGS) $(RTL_SRC)
 	$(MAKE) -C $(VOBJ_DIR) -f V$(RTL_TOP).mk \
 		OPT_FAST="-O3" \
-		USER_CPPFLAGS="-std=gnu++17 -isystem $(SYSTEMC_INC) -DSC_ALLOW_DEPRECATED_IEEE_API" \
+		USER_CPPFLAGS="-std=gnu++17 $(SYSTEMC_INC_FLAG) -DSC_ALLOW_DEPRECATED_IEEE_API" \
 		V$(RTL_TOP)__ALL.a verilated.o verilated_threads.o verilated_vcd_c.o verilated_vcd_sc.o
 
 $(OBJ_DIR)/%.o: $(LIBSOC)/%.c
