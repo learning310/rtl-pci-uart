@@ -566,14 +566,14 @@ module uart16550_axilite (
 
     always @(posedge s_axi_aclk) begin
         if (!s_axi_aresetn) begin
-            cts_n_meta <= cts_n;
-            cts_n_sync <= cts_n;
-            dsr_n_meta <= dsr_n;
-            dsr_n_sync <= dsr_n;
-            ri_n_meta  <= ri_n;
-            ri_n_sync  <= ri_n;
-            dcd_n_meta <= dcd_n;
-            dcd_n_sync <= dcd_n;
+            cts_n_meta <= 1'b1;
+            cts_n_sync <= 1'b1;
+            dsr_n_meta <= 1'b1;
+            dsr_n_sync <= 1'b1;
+            ri_n_meta  <= 1'b1;
+            ri_n_sync  <= 1'b1;
+            dcd_n_meta <= 1'b1;
+            dcd_n_sync <= 1'b1;
         end else begin
             cts_n_meta <= cts_n;
             cts_n_sync <= cts_n_meta;
@@ -594,6 +594,7 @@ module uart16550_axilite (
 
     reg  msr_cts_prev, msr_dsr_prev, msr_ri_prev, msr_dcd_prev;
     reg  msr_dcts, msr_ddsr, msr_teri, msr_ddcd;
+    reg  [1:0] msr_init_cnt;
 
     wire lsr_dr   = (rx_count > 5'd0);
     wire lsr_thre = (tx_count == 5'd0);
@@ -730,14 +731,15 @@ module uart16550_axilite (
 
             lsr_oe       <= 1'b0;
 
-            msr_cts_prev <= ~cts_n;
-            msr_dsr_prev <= ~dsr_n;
-            msr_ri_prev  <= ~ri_n;
-            msr_dcd_prev <= ~dcd_n;
+            msr_cts_prev <= 1'b0;
+            msr_dsr_prev <= 1'b0;
+            msr_ri_prev  <= 1'b0;
+            msr_dcd_prev <= 1'b0;
             msr_dcts     <= 1'b0;
             msr_ddsr     <= 1'b0;
             msr_teri     <= 1'b0;
             msr_ddcd     <= 1'b0;
+            msr_init_cnt <= 2'd0;
 
             cti_cnt      <= 10'd0;
             cti_ip       <= 1'b0;
@@ -895,14 +897,20 @@ module uart16550_axilite (
             end
 
             // -----------------------------------------------------------------
-            // Modem Status Delta Tracking
+            // Modem Status Delta Tracking (mask deltas during 3-cycle sync settle)
             // -----------------------------------------------------------------
             msr_cts_prev <= msr_cts;
             msr_dsr_prev <= msr_dsr;
             msr_ri_prev  <= msr_ri;
             msr_dcd_prev <= msr_dcd;
 
-            if (msr_read) begin
+            if (msr_init_cnt < 2'd3) begin
+                msr_init_cnt <= msr_init_cnt + 2'd1;
+                msr_dcts     <= 1'b0;
+                msr_ddsr     <= 1'b0;
+                msr_teri     <= 1'b0;
+                msr_ddcd     <= 1'b0;
+            end else if (msr_read) begin
                 msr_dcts <= (msr_cts != msr_cts_prev);
                 msr_ddsr <= (msr_dsr != msr_dsr_prev);
                 msr_teri <= (msr_ri_prev && !msr_ri);
